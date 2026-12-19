@@ -100,6 +100,26 @@ fn simple_flow_file_plan_covers_the_source_and_test_inventory() {
         );
         declared.insert(path.to_owned());
     }
+    // The I24 signed-write authentication extension adds `src/auth/*` and its
+    // integration suite without rewriting the frozen SimpleFlow historical plan.
+    let auth_extension = fs::read_to_string("docs/interfaces/web-api.md").unwrap();
+    for path in [
+        "src/auth/mod.rs",
+        "src/auth/crypto.rs",
+        "src/auth/identity.rs",
+        "src/auth/envelope.rs",
+        "src/auth/store.rs",
+        "src/auth/target.rs",
+        "src/auth/client.rs",
+        "src/auth/cli.rs",
+        "tests/auth_signed_writes.rs",
+    ] {
+        assert!(
+            auth_extension.contains(path),
+            "extension file must be documented in I24 (docs/interfaces/web-api.md): {path}"
+        );
+        declared.insert(path.to_owned());
+    }
     let mut actual = BTreeSet::from(["Cargo.toml".to_owned()]);
     for directory in ["src", "tests", "tools/checks"] {
         let mut directories = vec![Path::new(directory).to_path_buf()];

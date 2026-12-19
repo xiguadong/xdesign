@@ -13,6 +13,14 @@ The tool must answer two questions:
 
 The project MBSE model expresses the first. The operational store expresses the second for new store-backed runs; independent SysML traces remain the authority for legacy and bootstrap runs. The workflow organizes how these models, records, and artifacts are produced and checked, who makes judgments, and when work may proceed.
 
+## Guiding Principles
+
+Three engineering principles govern xdesign's architecture, workflow, and evolution (architectural rationale in `docs/architecture/system-context.md#b10`):
+
+1. **Divide and Conquer**: Separate concerns into bounded, independently verifiable authorities—project MBSE models (`mbse/model/`) vs. per-wish operational traces (`.xdesign/`), normative specifications vs. immutable execution records, one owning home per fact (`docs/AGENTS.md`), composable stages, subflows, components, and interfaces, and external project management / task orchestration vs. systems engineering truth.
+2. **Observability Enables Control**: Humans can govern, optimize, and accept engineering work only when dedicated observation instruments make reality directly visible—covering **delivery-target & product observability** (measurable metrics plus correctness oracles proving target gains without regression), **process & compliance observability** (visual operator views, stage/gate status, trace slices, and honest disclosure of failures, drift, and `unevaluated` checks across wish-to-implementation), **design & documentation observability** (model-derived diagrams and navigable linked docs), and **project-progress observability** (boards and visible execution surfaces)—all backed by revision-bound snapshots and re-openable evidence.
+3. **Experience + Discipline (Semantic Rules and Syntactic Rules)**: Combine deterministic **discipline (syntactic rules)**—fixed scripts and compiler checks (`CheckKind::syntactic`, `JudgeAuthority::script`) that enforce repeatable structural invariants without rationalization—with explicit **experience (semantic rules)**—named criteria and authorized agent or human judgments (`CheckKind::semantic`, `JudgeAuthority::agent` / `human`) that capture domain trade-offs, design adequacy, and stakeholder intent. Neither replaces the other: syntactic passes never establish semantic acceptance, mature recurring experience should progressively crystallize into reusable checkpoints and deterministic rules, and delivery-target authority belongs to humans.
+
 ## Start a task
 
 Read docs/index.md for the document map. Use the matching route and read the owning page before editing:

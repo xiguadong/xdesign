@@ -52,8 +52,53 @@ pub fn dispatch_at(root: &Path, args: &[String]) -> Result<Value, RsCheckpointEr
         ["show", checkpoint_id] => show_reply(root, checkpoint_id),
         ["save", "--request", request_uri] => {
             let request = read_request(root, request_uri)?;
+            let checkpoint_id = request.checkpoint_id.clone();
+            let store_root = crate::storage::cli::resolve_store_root(root, None, false).ok();
+            let payload_bytes = serde_json::to_vec(&json!({
+                "checkpoint_id": checkpoint_id,
+                "request_uri": request_uri,
+            }))
+            .unwrap_or_default();
+            let pending_signer = match &store_root {
+                Some(sr) => crate::auth::cli::prepare_local_write_signature(
+                    sr,
+                    "checkpoint.save",
+                    &checkpoint_id,
+                    &payload_bytes,
+                    crate::auth::Role::Member,
+                    false,
+                )
+                .map_err(|e| RsCheckpointError::Request(e.to_string()))?,
+                None => None,
+            };
             let outcome = save(root, request)?;
-            Ok(save_reply(&outcome))
+            let mut reply = save_reply(&outcome);
+            if let (Some(sr), Some((_, signer))) = (&store_root, pending_signer) {
+                let seq = crate::auth::cli::commit_local_write_audit(
+                    sr,
+                    &signer,
+                    "accepted",
+                    json!({
+                        "checkpoint_id": outcome.checkpoint.checkpoint_id,
+                        "version": outcome.version,
+                    }),
+                )
+                .map_err(|e| RsCheckpointError::Internal(e.to_string()))?;
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("audit_seq".into(), json!(seq));
+                    obj.insert(
+                        "signed_by".into(),
+                        json!({
+                            "key_id": signer.key.key_id,
+                            "handle": signer.key.handle,
+                            "role": signer.key.role,
+                            "principal_kind": signer.key.principal_kind,
+                            "alg": signer.key.alg,
+                        }),
+                    );
+                }
+            }
+            Ok(reply)
         }
         _ => Err(RsCheckpointError::Request(format!(
             "invalid checkpoint arguments\n{HELP}"

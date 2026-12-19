@@ -1,0 +1,71 @@
+{
+  "profile_id": "xdesign-sysml-docs",
+  "version": "2.0.0",
+  "contract_digest_version": "4",
+  "language": "en",
+  "document_class": "interface",
+  "name": "artifact-protocol",
+  "template_id": "boundary-protocol",
+  "metadata": {
+    "title": "PulseCore Artifact Container and Plugin SPI Protocol",
+    "status": "designed-only",
+    "revision": "1",
+    "model_sources": [
+      "mbse/model/pulsecore.sysml"
+    ],
+    "related_links": [
+      {
+        "label": "Ownership",
+        "target": "#I01"
+      },
+      {
+        "label": "Envelope & Layout",
+        "target": "#I02"
+      },
+      {
+        "label": "Compatibility Matrix",
+        "target": "#I03"
+      }
+    ],
+    "trace": {
+      "requirements": [
+        "docs/requirements/pulsecore-requirements.md#R01"
+      ],
+      "verification": [
+        "docs/verification/pulsecore-verification.md#V02"
+      ]
+    },
+    "diagrams": [
+      {
+        "id": "I02-1",
+        "kind": "mermaid",
+        "concern": "container-envelope",
+        "model_view": "PulseCoreModel::ArtifactContainer",
+        "status": "designed-only",
+        "limits": "Logical section layout; byte-level C structs are pinned in target_artifact.h."
+      }
+    ]
+  },
+  "sections": {
+    "ownership": {
+      "anchor": "I01",
+      "content": "This protocol governs the boundary between the chip-agnostic `PulseCore` cache/runtime and isolated target SoC plugins:\n\n| Artifact / Handle | Producer | Consumer | Lifetime & Freeing Rule |\n| --- | --- | --- | --- |\n| `.pmc` Generic Envelope | `MCodeCacheManager` | `MCodeCacheManager` & Runtime | Read-only `mmap` view; unmapped only after all referencing tasks drain. |\n| `TargetPayloadSection` (opaque) | `TargetCodegenPlugin` | `DeviceExecutionHal` | Passed as immutable `(ptr, len)` slice; generic layers never parse its bytes. |\n| `.pwpk` Shared Weights | `TargetWeightCodec` (load time) | Session `PersistentWeightPool` | Allocated once per session via HAL; freed only after all arenas and plugin handles destroy. |"
+    },
+    "protocol": {
+      "anchor": "I02",
+      "content": "Every cached execution unit separates a **chip-agnostic fixed-endian envelope** from an **opaque target payload** so adding new SoCs requires zero container changes:\n\n```mermaid\nflowchart LR\n    classDef env fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef opq fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065\n    classDef wgt fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    HDR[\"GenericHmcHeader (Little-Endian)<br/>Magic, Container Ver, 7D Cache Key, target_id, Payload Ver\"]:::env\n    META[\"Region MetaTable (64B Aligned)<br/>Logical I/O, Arena Offsets, Barriers, Weight Refs\"]:::env\n    PAY[\"Opaque TargetPayloadSection<br/>Plugin-Owned Microcode & Relocations\"]:::opq\n    WP[\"Shared .pwpk Weight File (128B Aligned)<br/>Independent weight_codec_ver + Packed Slices\"]:::wgt\n\n    HDR --> META --> PAY\n    META -.->|\"Slice Offset Ref\"| WP\n```\n\n> **Figure I02-1 — Generic Envelope vs Opaque Target Payload:** The cache manager validates only the generic header and region table, forwarding the opaque payload verbatim to the registered target plugin while referencing shared `.pwpk` weight slices.\n\n- **Plugin ABI handshake:** Dynamic plugins expose one pure-C descriptor function returning `struct_size`, `plugin_abi_major.minor`, `target_id`, and a pure-C vtable—zero C++ STL types cross `dlopen`.\n- **Cross-architecture determinism:** All envelope headers use explicit fixed-width little-endian fields and deterministic ordering so x86_64 AOT and ARM64 JIT produce byte-identical SHA-256 digests."
+    },
+    "compatibility": {
+      "anchor": "I03",
+      "content": "Every opened `.pmc` / `.pwpk` file runs a mandatory **probe-before-load** handshake:\n\n| Probe Outcome | Online JIT / Hybrid Mode | Read-Only AOT-Only Mode | `.pwpk` Weight Reuse |\n| --- | --- | --- | --- |\n| **Same major, compatible minor, valid SHA-256** | Load directly (missing optional minor fields take defaults). | Load directly. | 100% reused. |\n| **Major container/payload mismatch** | Emit `CACHE_MISS_FORMAT_UPGRADE` trace event, recompile via Stages 5–7, and atomically replace writable cache entry. | Fail fast with `ERR_ARTIFACT_INCOMPATIBLE` carrying actual vs required versions. | Reused whenever `weight_codec_major` and weight digest match. |\n| **Bad magic, wrong `target_id`, or checksum corruption** | Emit `CACHE_MISS_CORRUPTED`, quarantine entry, and recompile cleanly. | Fail fast with `ERR_ARTIFACT_CORRUPTED`. | Rebuilt only if `.pwpk` itself fails verification. |"
+    }
+  },
+  "models": [
+    {
+      "pack": "catalog/shared/mixed/mbse/model/pulsecore.sysml",
+      "target": "mbse/model/pulsecore.sysml"
+    }
+  ],
+  "figures": [],
+  "expected_document": "catalog/entries/boundary-protocol/en/example.md"
+}

@@ -61,6 +61,9 @@ def _contract(profile_root: str | Path | None = None) -> dict[str, Any]:
     if profile.get("schema_version") == "1.3":
         from .bilingual import load_bilingual_contract
         return load_bilingual_contract(root, _contract)
+    if profile.get("schema_version") == "2.0":
+        from .v2 import load_v2_contract
+        return load_v2_contract(root, _contract)
     if profile.get("schema_version") != "1.0":
         raise _error("invalid-profile", "Unsupported profile schema")
     for key in ("profile_id", "version", "rules_file", "document_classes", "project",
@@ -226,7 +229,7 @@ def _legacy_get_contract(profile_root: str | Path | None = None) -> dict[str, An
     result = {"ok": True, **_identity(contract), "profile": contract["profile"],
               "rules": contract["rules"], "templates": templates,
               "catalog": catalog, "semantic_review_required": True}
-    if contract["profile"]["schema_version"] == "1.3":
+    if contract["profile"]["schema_version"] in ("1.3", "2.0"):
         for entry_id, entry in contract["entries_by_id"].items():
             path = entry["variants"]["en"]["resources"]["template"]
             templates[entry_id] = contract["resources"][path].decode("utf-8")
@@ -238,6 +241,8 @@ def _legacy_get_contract(profile_root: str | Path | None = None) -> dict[str, An
             "shared_resource_index": contract["shared_resource_index"],
             "resource_bytes": contract["resource_bytes"],
         })
+        if contract["profile"]["schema_version"] == "2.0":
+            result["diagram_rules"] = contract["profile"]["diagram_rules"]
     return result
 
 
@@ -378,6 +383,12 @@ def _document_parts(contract: Mapping[str, Any], target: Path, document_class: s
                     effective: Mapping[str, Any] | None = None) -> tuple[str, list[str]]:
     spec = spec or contract["profile"]["document_classes"][document_class]
     effective = effective or effective_identity_for_contract(contract, document_class, None)
+    if contract["profile"].get("schema_version") == "2.0":
+        from .v2 import render_v2_document, validate_v2_metadata
+        norm_meta = validate_v2_metadata(metadata)
+        _model_sources(target, contract["profile"], norm_meta["model_sources"], known_models)
+        rendered, anchor_map = render_v2_document(contract, spec, effective, norm_meta, sections)
+        return rendered, list(anchor_map.values())
     if not isinstance(metadata, dict) or set(metadata) != {"title", "status", "revision", "model_sources"}:
         raise _error("missing-metadata", "Metadata needs title, status, revision, and model_sources", "DOC-002")
     if not isinstance(sections, dict) or set(sections) != {item["key"] for item in spec["required_sections"]}:
@@ -443,21 +454,23 @@ def _load_registry(target: Path, contract: Mapping[str, Any]) -> dict[str, Any]:
     paths: set[str] = set()
     required = {"path", "class", "profile_id", "version", "contract_sha256"}
     allowed = {*required, "template_id", "contract_digest_version", "language"}
-    digest_versions = ("1", "2", "3") if contract["profile"]["schema_version"] == "1.3" else ("1", "2")
+    schema = contract["profile"]["schema_version"]
+    digest_versions = ("1", "2", "3", "4") if schema == "2.0" else ("1", "2", "3") if schema == "1.3" else ("1", "2")
     for entry in data["entries"]:
+        dv = entry.get("contract_digest_version")
         if not isinstance(entry, dict) or not required.issubset(entry) or not set(entry).issubset(allowed) \
                 or any(not isinstance(entry[key], str) or not entry[key] for key in required) \
                 or re.fullmatch(r"[0-9a-f]{64}", entry["contract_sha256"]) is None \
                 or ("template_id" in entry and entry["template_id"] is not None
                     and not isinstance(entry["template_id"], str)) \
-                or ("contract_digest_version" in entry
-                    and entry["contract_digest_version"] not in digest_versions) \
+                or ("contract_digest_version" in entry and dv not in digest_versions) \
                 or ("language" in entry and (not isinstance(entry["language"], str) or not entry["language"])) \
-                or ("language" in entry and entry.get("contract_digest_version") != "3") \
-                or (entry.get("contract_digest_version") == "3" and contract["profile"]["schema_version"] != "1.3"):
+                or ("language" in entry and dv not in ("3", "4")) \
+                or (dv == "3" and schema not in ("1.3", "2.0")) \
+                or (dv == "4" and schema != "2.0"):
             raise _error("registry-mismatch", "Registry entry is invalid", "DOC-002", relative)
         path = _safe_rel(entry["path"], "Registered document")
-        if contract["profile"]["schema_version"] in ("1.2", "1.3") and not entry["path"].startswith(contract["profile"]["project"]["docs_root"] + "/"):
+        if schema in ("1.2", "1.3", "2.0") and not entry["path"].startswith(contract["profile"]["project"]["docs_root"] + "/"):
             raise _error("registry-mismatch", "Registered path is outside docs_root", "DOC-002", relative)
         if path.as_posix() in paths:
             raise _error("registry-mismatch", "Duplicate registry document", "DOC-002", relative)
@@ -700,6 +713,9 @@ def _content_security_findings(relative: str, text: str, expected_marker: str) -
 def _managed_findings(relative: str, text: str, spec: Mapping[str, Any],
                       contract: Mapping[str, Any], target: Path,
                       known_models: list[str], effective: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if contract["profile"].get("schema_version") == "2.0":
+        from .v2 import v2_managed_findings
+        return v2_managed_findings(relative, text, spec, contract, target, known_models, effective)
     lines = _masked_lines(text)
     findings: list[dict[str, Any]] = []
     expected_marker = marker(effective)
@@ -1355,26 +1371,31 @@ def _legacy_attach_figure(target_root: str | Path, document_class: str, name: st
 
 
 # Stable public positional API; structured additions are keyword-only.
+def _probe_schema(profile_root):
+    try:
+        root = Path(profile_root) if profile_root is not None else KIT_ROOT
+        profile = json.loads(_read_pack_file(root, "profile.json"))
+        return profile.get("schema_version")
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _structured_selection(profile_root):
     # This dispatch probe is not validation. Malformed/unreadable packs go through
     # preflight first and then the normal typed loader; legacy valid packs retain
     # their historical error ordering.
-    try:
-        root = Path(profile_root) if profile_root is not None else KIT_ROOT
-        profile = json.loads(_read_pack_file(root, "profile.json"))
-        return profile.get("schema_version") not in ("1.0", "1.1")
-    except (OSError, ValueError, TypeError):
-        return True
+    return _probe_schema(profile_root) not in ("1.0", "1.1")
 
 
 def _public(name, arguments):
     from . import structured
     from .io_boundary import operation, LAUNCH_PIN, LAUNCH_SCHEMA
     with operation(name):
-        structured_pack = LAUNCH_SCHEMA.get() in ("1.2", "1.3") or _structured_selection(arguments.get("profile_root"))
+        schema = LAUNCH_SCHEMA.get() or _probe_schema(arguments.get("profile_root"))
+        structured_pack = schema in ("1.2", "1.3", "2.0") or _structured_selection(arguments.get("profile_root"))
         if structured_pack:
             request = {k:v for k,v in arguments.items() if k not in ("target_root", "profile_root")}
-            structured.preflight(name, **request)
+            structured.preflight(name, schema_version=schema, **request)
             if name == "get_contract":
                 structured.load(arguments.get("profile_root"))
                 return _legacy_get_contract(arguments.get("profile_root"))

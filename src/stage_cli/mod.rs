@@ -69,11 +69,17 @@ impl std::fmt::Display for StageError {
 }
 
 pub const HELP: &str =
-    "Usage: xdesign init WISH_ID --flow simple-flow|wish-verify [--wish FILE] [--checks FILE]
-       xdesign next WISH_ID
-       xdesign check WISH_ID [--result FILE] [--operation-id ID]
+    "Usage: xdesign init WISH_ID --flow simple-flow|wish-verify [--wish FILE] [--checks FILE] [--remote URL | --target NAME]
+       xdesign next WISH_ID [--remote URL | --target NAME]
+       xdesign check WISH_ID [--result FILE] [--operation-id ID] [--remote URL | --target NAME]
        xdesign store COMMAND [OPTIONS]
-       xdesign checkpoint list|show CHECKPOINT_ID|save --request FILE
+       xdesign checkpoint list|show CHECKPOINT_ID|save --request FILE [--remote URL | --target NAME]
+       xdesign identity init|show|export|list|use [OPTIONS]
+       xdesign project auth init|status [OPTIONS]
+       xdesign key add|list|revoke [OPTIONS]
+       xdesign audit list|verify [OPTIONS]
+       xdesign target set|list|use|rm [OPTIONS]
+       xdesign whoami [--remote URL | --target NAME | --store-root PATH]
        xdesign web [--host HOST] [--port PORT] [--open]
        xdesign --help
 
@@ -87,9 +93,12 @@ check records outputs, evaluates the stage's gates and returns correction work,
 successor work or completion. Semantic gates require a snapshot-bound judgment in
 the optional result JSON; see docs/design/stage-cli.md for the exchange schema.
 New runs use .xdesign/ and materialize operational state in cache/. Existing
-cache-backed runs stay legacy. web serves the embedded operator web UI; loopback
-by default. Exit codes: 0 work/completed, 1 blocked check, 2 invalid request or
-command error. Legacy commands: xdesign simple-flow demo ...; xdesign wish-verify demo ...";
+cache-backed runs stay legacy. Signed multi-user writes use Ed25519 keys stored in
+~/.xdesign/identity/ (created via 'xdesign identity init' and registered via
+'xdesign project auth init' / 'xdesign key add'). web serves the embedded operator
+web UI and signed write gateway; loopback by default. Exit codes: 0 work/completed,
+1 blocked check, 2 invalid request or command error. Legacy commands:
+xdesign simple-flow demo ...; xdesign wish-verify demo ...";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -867,7 +876,75 @@ fn dispatch_command(args: &[String]) -> Result<(Value, i32), StageError> {
             return inspect_backend(id, backend, revision, Some(h));
         }
         validate_cache(id, &cache, h)?;
-        dispatch_guarded(args, Some(h))
+        let cmd_name = args.first().map(String::as_str).unwrap_or("");
+        let signed_action = match cmd_name {
+            "init" => Some("wish.init"),
+            "check" => Some("wish.check"),
+            _ => None,
+        };
+        let pending_signer = if let Some(action) = signed_action {
+            let requires_human = if cmd_name == "check" {
+                args.windows(2)
+                    .find(|w| w[0] == "--result")
+                    .and_then(|w| fs::read_to_string(&w[1]).ok())
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| {
+                        v.get("judgment")
+                            .and_then(|j| j.get("authority"))
+                            .and_then(Value::as_str)
+                            .map(|a| a == "human")
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let payload = serde_json::to_vec(&json!({
+                "command": cmd_name,
+                "wish_id": id,
+                "args": args,
+            }))
+            .map_err(|e| e.to_string())?;
+            xdesign::auth::cli::prepare_local_store_signature(
+                h,
+                action,
+                id,
+                &payload,
+                xdesign::auth::Role::Member,
+                requires_human,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        let (mut reply, code) = dispatch_guarded(args, Some(h))?;
+        if let Some(signer) = pending_signer {
+            let outcome = if code == 0 { "accepted" } else { "blocked" };
+            let seq = xdesign::auth::cli::commit_local_store_audit(
+                h,
+                &signer,
+                outcome,
+                json!({
+                    "wish_id": id,
+                    "command": cmd_name,
+                    "exit_code": code,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert("audit_seq".into(), json!(seq));
+                obj.insert(
+                    "signed_by".into(),
+                    json!({
+                        "key_id": signer.key.key_id,
+                        "handle": signer.key.handle,
+                        "role": signer.key.role,
+                        "principal_kind": signer.key.principal_kind,
+                        "alg": signer.key.alg,
+                    }),
+                );
+            }
+        }
+        Ok((reply, code))
     })
     .map_err(StageError::from)
 }

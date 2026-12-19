@@ -49,17 +49,28 @@ pub trait Lifecycle: Send + Sync {
         cwd: &Path,
         store_root: Option<&Path>,
     ) -> Result<LifecycleOutput, String>;
+
+    fn run_with_gateway_token(
+        &self,
+        args: &[String],
+        cwd: &Path,
+        store_root: Option<&Path>,
+        _gateway_token_path: Option<&Path>,
+    ) -> Result<LifecycleOutput, String> {
+        self.run(args, cwd, store_root)
+    }
 }
 
 /// Production runner: the same executable that is serving this page.
 pub struct ProcessLifecycle;
 
-impl Lifecycle for ProcessLifecycle {
-    fn run(
+impl ProcessLifecycle {
+    fn run_impl(
         &self,
         args: &[String],
         cwd: &Path,
         store_root: Option<&Path>,
+        gateway_token_path: Option<&Path>,
     ) -> Result<LifecycleOutput, String> {
         let executable = std::env::current_exe()
             .map_err(|error| format!("cannot locate the xdesign executable: {error}"))?;
@@ -71,6 +82,14 @@ impl Lifecycle for ProcessLifecycle {
             }
             None => {
                 command.env_remove("XDESIGN_STORE_ROOT");
+            }
+        }
+        match gateway_token_path {
+            Some(token_path) => {
+                command.env(crate::auth::cli::GATEWAY_TOKEN_ENV, token_path);
+            }
+            None => {
+                command.env_remove(crate::auth::cli::GATEWAY_TOKEN_ENV);
             }
         }
         let outcome =
@@ -101,6 +120,27 @@ impl Lifecycle for ProcessLifecycle {
     }
 }
 
+impl Lifecycle for ProcessLifecycle {
+    fn run(
+        &self,
+        args: &[String],
+        cwd: &Path,
+        store_root: Option<&Path>,
+    ) -> Result<LifecycleOutput, String> {
+        self.run_impl(args, cwd, store_root, None)
+    }
+
+    fn run_with_gateway_token(
+        &self,
+        args: &[String],
+        cwd: &Path,
+        store_root: Option<&Path>,
+        gateway_token_path: Option<&Path>,
+    ) -> Result<LifecycleOutput, String> {
+        self.run_impl(args, cwd, store_root, gateway_token_path)
+    }
+}
+
 fn command_name(args: &[String]) -> &str {
     args.first().map(String::as_str).unwrap_or("command")
 }
@@ -127,6 +167,7 @@ pub struct AppState {
     pub store_root: Option<PathBuf>,
     selected: std::sync::Mutex<Option<PathBuf>>,
     selection_failure: Option<String>,
+    write_lock: std::sync::Mutex<()>,
     pub lifecycle: Box<dyn Lifecycle>,
 }
 
@@ -137,6 +178,7 @@ impl AppState {
             store_root: None,
             selected: std::sync::Mutex::new(None),
             selection_failure: Some(message),
+            write_lock: std::sync::Mutex::new(()),
             lifecycle: Box::new(ProcessLifecycle),
         }
     }
@@ -146,6 +188,7 @@ impl AppState {
             store_root: None,
             selected: std::sync::Mutex::new(None),
             selection_failure: None,
+            write_lock: std::sync::Mutex::new(()),
             lifecycle: Box::new(ProcessLifecycle),
         }
     }
@@ -177,6 +220,7 @@ impl AppState {
             selected: std::sync::Mutex::new(Some(store_root.clone())),
             selection_failure: None,
             store_root: Some(store_root),
+            write_lock: std::sync::Mutex::new(()),
             lifecycle: Box::new(ProcessLifecycle),
         }
     }
@@ -192,6 +236,7 @@ impl AppState {
             selected: std::sync::Mutex::new(Some(store_root.clone())),
             selection_failure: None,
             store_root: Some(store_root),
+            write_lock: std::sync::Mutex::new(()),
             lifecycle,
         }
     }
@@ -296,6 +341,20 @@ fn route_api(state: &AppState, request: &Request) -> ApiResult {
             require_method(request, Method::Get)?;
             Ok(flows(state))
         }
+        ["api", "sysml"] => {
+            require_method(request, Method::Get)?;
+            Ok(http::json_ok(super::sysml::inspect_project(
+                &state.project_root,
+            )))
+        }
+        ["api", "sysml", "file"] => {
+            require_method(request, Method::Get)?;
+            let path = request.query_param("path").unwrap_or("");
+            match super::sysml::read_mbse_file(&state.project_root, path) {
+                Ok(data) => Ok(http::json_ok(data)),
+                Err((status, code, msg)) => Ok(http::json_error(status, code, msg)),
+            }
+        }
         ["api", "wishes"] => match request.method {
             Method::Get => wishes(state),
             Method::Post => create_wish(state, request),
@@ -317,6 +376,26 @@ fn route_api(state: &AppState, request: &Request) -> ApiResult {
         ["api", "wishes", wish_id, "material"] if valid_wish_id(wish_id) => {
             require_method(request, Method::Get)?;
             material(state, wish_id, request)
+        }
+        ["api", "auth", "status"] => {
+            require_method(request, Method::Get)?;
+            api_auth_status(state)
+        }
+        ["api", "auth", "keys"] => match request.method {
+            Method::Get => api_auth_keys(state),
+            Method::Post => api_auth_key_add(state, request),
+        },
+        ["api", "auth", "keys", "revoke"] => {
+            require_method(request, Method::Post)?;
+            api_auth_key_revoke(state, request)
+        }
+        ["api", "auth", "audit"] => {
+            require_method(request, Method::Get)?;
+            api_auth_audit(state, request)
+        }
+        ["api", "auth", "whoami"] => {
+            require_method(request, Method::Post)?;
+            api_auth_whoami(state, request)
         }
         ["api", "checkpoints"] => match request.method {
             Method::Get => checkpoint_list(state),
@@ -367,14 +446,26 @@ fn valid_checkpoint_id(checkpoint_id: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn health(state: &AppState) -> Response {
-    let store_present = matches!(open_store(state), Ok(Some(_)));
+    let store_result = open_store(state);
+    let store_present = matches!(&store_result, Ok(Some(_)));
+    let (auth_mode, store_id) = match &store_result {
+        Ok(Some(store)) => (
+            crate::auth::store::auth_mode(store)
+                .map(|m| m.as_str().to_owned())
+                .unwrap_or_else(|_| "local_unsigned".into()),
+            Some(store.store_id().to_owned()),
+        ),
+        _ => ("local_unsigned".into(), None),
+    };
     http::json_ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "project_root": state.project_root.to_string_lossy(),
         "store_root": state.selected_root(),
         "selection_state": if state.selection_failure.is_some() {"diagnostic"} else if state.selected_root().is_none() {"legacy_only"} else {"selected"},
-        "location_diagnostic": open_store(state).err().map(|e|json!({"code":e.code,"message":e.message})),
+        "location_diagnostic": store_result.err().map(|e|json!({"code":e.code,"message":e.message})),
         "store_present": store_present,
+        "store_id": store_id,
+        "auth_mode": auth_mode,
         "now": utc_now(),
     }))
 }
@@ -1398,6 +1489,7 @@ struct ArtifactDigest {
 }
 
 fn check(state: &AppState, wish_id: &str, request: &Request) -> ApiResult {
+    let _write_guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let body: Value = parse_json_body(request)?;
     let object = body.as_object().ok_or_else(|| {
         ApiError::bad_request("invalid_json", "The request body must be a JSON object.")
@@ -1436,6 +1528,17 @@ fn check(state: &AppState, wish_id: &str, request: &Request) -> ApiResult {
             Some(parsed)
         }
     };
+    let requires_human = judgment
+        .as_ref()
+        .is_some_and(|j| j.authority.as_str() == "human");
+    let verified_signer = verify_write_gate(
+        state,
+        request,
+        "wish.check",
+        wish_id,
+        crate::auth::Role::Member,
+        requires_human,
+    )?;
     ensure_wish_exists(state, wish_id)?;
     load_wish_selected(state, wish_id, None)?;
     let next = run_lifecycle(state, &["next", wish_id])
@@ -1503,7 +1606,10 @@ fn check(state: &AppState, wish_id: &str, request: &Request) -> ApiResult {
         .and_then(Value::as_u64)
         .ok_or_else(|| ApiError::internal("xdesign next work has no artifact_revision."))?;
     let description = description.unwrap_or_else(|| format!("Web check, stage {stage_id}"));
-    let performed_by = performed_by.unwrap_or_else(|| "xdesign web operator".into());
+    let performed_by = performed_by.unwrap_or_else(|| match &verified_signer {
+        Some(signer) => format!("{} ({})", signer.key.handle, signer.key.key_id),
+        None => "xdesign web operator".into(),
+    });
     let mut result = json!({
         "wish_id": wish_id,
         "run_id": run_id,
@@ -1535,19 +1641,43 @@ fn check(state: &AppState, wish_id: &str, request: &Request) -> ApiResult {
             ApiError::internal(format!("cannot encode the check result: {error}"))
         })?,
     )?;
-    let output = run_lifecycle(state, &["check", wish_id, "--result", attempt_uri.as_str()])
-        .map_err(|message| ApiError::new(500, "check_failed", message))?;
+    let output = run_lifecycle_signed(
+        state,
+        &["check", wish_id, "--result", attempt_uri.as_str()],
+        verified_signer.is_some(),
+    )
+    .map_err(|message| ApiError::new(500, "check_failed", message))?;
     match output.exit_code {
         0 | 1 => {
             let response: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
                 ApiError::internal(format!("xdesign check returned invalid JSON: {error}"))
             })?;
-            Ok(http::json_ok(json!({
+            let mut reply = json!({
                 "exit_code": output.exit_code,
                 "response": response,
                 "stdout": String::from_utf8_lossy(&output.stdout),
                 "stderr": String::from_utf8_lossy(&output.stderr),
-            })))
+            });
+            if let Some(signer) = verified_signer {
+                let audit_outcome = if output.exit_code == 0 {
+                    "accepted"
+                } else {
+                    "blocked"
+                };
+                let seq = commit_gateway_audit(
+                    state,
+                    &signer,
+                    audit_outcome,
+                    json!({
+                        "wish_id": wish_id,
+                        "stage_id": stage_id,
+                        "exit_code": output.exit_code,
+                    }),
+                )?;
+                reply["audit_seq"] = json!(seq);
+                reply["signed_by"] = signer_summary_json(&signer);
+            }
+            Ok(http::json_ok(reply))
         }
         _ => Err(lifecycle_location_error(&output).unwrap_or_else(|| {
             ApiError::new(
@@ -1722,6 +1852,7 @@ struct BindingRequest {
 }
 
 fn create_wish(state: &AppState, request: &Request) -> ApiResult {
+    let _write_guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let body: Value = parse_json_body(request)?;
     let object = body.as_object().ok_or_else(|| {
         ApiError::bad_request("invalid_json", "The request body must be a JSON object.")
@@ -1758,6 +1889,24 @@ fn create_wish(state: &AppState, request: &Request) -> ApiResult {
             ))
         }
     };
+    let wish_sysml = match object.get("wish_sysml") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            if raw.trim().is_empty() || raw.len() > 65_536 {
+                return Err(ApiError::bad_request(
+                    "invalid_wish_sysml",
+                    "wish_sysml must be 1 to 65536 bytes.",
+                ));
+            }
+            Some(raw.clone())
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "invalid_wish_sysml",
+                "wish_sysml must be a string.",
+            ))
+        }
+    };
     let flow_id = required_string(object, "flow_id")?;
     if !matches!(flow_id.as_str(), "simple-flow" | "wish-verify") {
         return Err(ApiError::bad_request(
@@ -1766,6 +1915,14 @@ fn create_wish(state: &AppState, request: &Request) -> ApiResult {
         ));
     }
     let bindings = parse_bindings(&flow_id, object.get("checks"))?;
+    let verified_signer = verify_write_gate(
+        state,
+        request,
+        "wish.init",
+        &wish_id,
+        crate::auth::Role::Member,
+        false,
+    )?;
     ensure_wish_absent(state, &wish_id)?;
     state.require_persistent_root()?;
     with_store_view(state, |store| {
@@ -1778,10 +1935,9 @@ fn create_wish(state: &AppState, request: &Request) -> ApiResult {
     validate_library_bindings(state, &bindings)?;
     let source_uri = format!("cache/web/wishes/{wish_id}.sysml");
     let source_path = project_path(&state.project_root, &source_uri)?;
-    write_project_file(
-        &source_path,
-        wish_source(&wish_id, &title, description.as_deref(), &flow_id).as_bytes(),
-    )?;
+    let source_content = wish_sysml
+        .unwrap_or_else(|| wish_source(&wish_id, &title, description.as_deref(), &flow_id));
+    write_project_file(&source_path, source_content.as_bytes())?;
     let non_default = bindings.iter().any(|binding| binding.mode != "default");
     let checks_uri = if non_default {
         let uri = format!("cache/web/checks/{wish_id}.json");
@@ -1825,9 +1981,7 @@ fn create_wish(state: &AppState, request: &Request) -> ApiResult {
         args.push("--checks".to_owned());
         args.push(checks_uri.clone());
     }
-    let output = state
-        .lifecycle
-        .run(&args, &state.project_root, state.selected_root().as_deref())
+    let output = run_lifecycle_vec_signed(state, &args, verified_signer.is_some())
         .map_err(|message| ApiError::new(500, "init_failed", message))?;
     if output.exit_code != 0 {
         if let Some(error) = lifecycle_location_error(&output) {
@@ -1850,13 +2004,27 @@ fn create_wish(state: &AppState, request: &Request) -> ApiResult {
     let init: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
         ApiError::internal(format!("xdesign init returned invalid JSON: {error}"))
     })?;
-    Ok(http::json_ok(json!({
+    let mut reply = json!({
         "wish_id": wish_id,
         "flow_id": flow_id,
         "init": init,
         "stdout": String::from_utf8_lossy(&output.stdout),
         "stderr": String::from_utf8_lossy(&output.stderr),
-    })))
+    });
+    if let Some(signer) = verified_signer {
+        let seq = commit_gateway_audit(
+            state,
+            &signer,
+            "accepted",
+            json!({
+                "wish_id": wish_id,
+                "flow_id": flow_id,
+            }),
+        )?;
+        reply["audit_seq"] = json!(seq);
+        reply["signed_by"] = signer_summary_json(&signer);
+    }
+    Ok(http::json_ok(reply))
 }
 
 /// The library kind a gate requires, or `None` when the gate cannot be
@@ -2364,6 +2532,7 @@ fn checkpoint_show(state: &AppState, checkpoint_id: &str) -> ApiResult {
 }
 
 fn checkpoint_save(state: &AppState, request: &Request) -> ApiResult {
+    let _write_guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let body = parse_json_body(request)?;
     if !body.is_object() {
         return Err(ApiError::bad_request(
@@ -2371,6 +2540,18 @@ fn checkpoint_save(state: &AppState, request: &Request) -> ApiResult {
             "The checkpoint save request must be a JSON object.",
         ));
     }
+    let checkpoint_target = body
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .unwrap_or("checkpoint");
+    let verified_signer = verify_write_gate(
+        state,
+        request,
+        "checkpoint.save",
+        checkpoint_target,
+        crate::auth::Role::Member,
+        false,
+    )?;
     let request_uri = format!(
         "cache/web/checkpoint-requests/{}.json",
         uuid::Uuid::new_v4()
@@ -2380,18 +2561,407 @@ fn checkpoint_save(state: &AppState, request: &Request) -> ApiResult {
         ApiError::internal(format!("cannot encode the checkpoint request: {error}"))
     })?;
     write_project_file(&request_path, &encoded)?;
-    let output = run_lifecycle(
+    let output = run_lifecycle_signed(
         state,
         &["checkpoint", "save", "--request", request_uri.as_str()],
+        verified_signer.is_some(),
     )
     .map_err(checkpoint_spawn_error)?;
     if output.exit_code != 0 {
         return Err(classify_checkpoint_error(&output, CheckpointAction::Save));
     }
-    Ok(http::json_ok(checkpoint_reply(
-        &output,
-        CheckpointAction::Save,
-    )?))
+    let mut reply = checkpoint_reply(&output, CheckpointAction::Save)?;
+    if let Some(signer) = verified_signer {
+        let seq = commit_gateway_audit(
+            state,
+            &signer,
+            "accepted",
+            json!({ "checkpoint_id": checkpoint_target }),
+        )?;
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("audit_seq".into(), json!(seq));
+            obj.insert("signed_by".into(), signer_summary_json(&signer));
+        }
+    }
+    Ok(http::json_ok(reply))
+}
+
+// ---------------------------------------------------------------------------
+// Cryptographic auth gateway endpoints (`/api/auth/*`)
+// ---------------------------------------------------------------------------
+
+fn auth_api_error(err: crate::auth::AuthError) -> ApiError {
+    ApiError::new(err.status, err.code, err.message)
+}
+
+fn signer_summary_json(signer: &crate::auth::store::VerifiedSigner) -> Value {
+    json!({
+        "key_id": signer.key.key_id,
+        "handle": signer.key.handle,
+        "display_name": signer.key.display_name,
+        "principal_kind": signer.key.principal_kind,
+        "role": signer.key.role,
+        "alg": signer.key.alg,
+        "signed_at": signer.envelope.signed_at,
+    })
+}
+
+struct GatewayTokenGuard {
+    path: PathBuf,
+}
+
+impl GatewayTokenGuard {
+    fn create(project_root: &Path) -> Result<Self, String> {
+        let dir = project_root.join("cache/web/auth-tokens");
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create gateway token dir: {e}"))?;
+        let path = dir.join(format!("{}.tok", uuid::Uuid::new_v4()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&path)
+            .map_err(|e| format!("cannot create gateway token file: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("cannot secure gateway token file: {e}"))?;
+        }
+        use std::io::Write;
+        file.write_all(b"verified\n")
+            .map_err(|e| format!("cannot write gateway token file: {e}"))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for GatewayTokenGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn run_lifecycle_signed(
+    state: &AppState,
+    args: &[&str],
+    gateway_verified: bool,
+) -> Result<LifecycleOutput, String> {
+    let owned = args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    run_lifecycle_vec_signed(state, &owned, gateway_verified)
+}
+
+fn run_lifecycle_vec_signed(
+    state: &AppState,
+    args: &[String],
+    gateway_verified: bool,
+) -> Result<LifecycleOutput, String> {
+    if !gateway_verified {
+        return state.lifecycle.run(
+            args,
+            &state.project_root,
+            state.selected_root().as_deref(),
+        );
+    }
+    let guard = GatewayTokenGuard::create(&state.project_root)?;
+    state.lifecycle.run_with_gateway_token(
+        args,
+        &state.project_root,
+        state.selected_root().as_deref(),
+        Some(&guard.path),
+    )
+}
+
+fn verify_write_gate(
+    state: &AppState,
+    request: &Request,
+    action: &str,
+    target: &str,
+    required_role: crate::auth::Role,
+    requires_human_principal: bool,
+) -> Result<Option<crate::auth::store::VerifiedSigner>, ApiError> {
+    with_store_view(state, |store| {
+        let Some(store) = store else {
+            return Ok(None);
+        };
+        let mode = crate::auth::store::auth_mode(store).map_err(auth_api_error)?;
+        if mode != crate::auth::AuthMode::SignedRequired {
+            return Ok(None);
+        }
+        let header = request.header(crate::auth::SIGNATURE_HEADER).ok_or_else(|| {
+            ApiError::new(
+                401,
+                "auth_required",
+                "This project requires a signed write envelope (X-XDesign-Signature). Run 'xdesign identity init' and submit writes via the xdesign CLI.",
+            )
+        })?;
+        let envelope = crate::auth::envelope::SignedEnvelope::from_header_value(header)
+            .map_err(auth_api_error)?;
+        let signer = crate::auth::store::verify_envelope(
+            store,
+            &envelope,
+            action,
+            target,
+            &request.body,
+            required_role,
+            true,
+        )
+        .map_err(auth_api_error)?;
+        if requires_human_principal
+            && signer.key.principal_kind != crate::auth::PrincipalKind::Human
+        {
+            return Err(ApiError::new(
+                403,
+                "human_authority_required",
+                format!(
+                    "Human semantic judgment requires a 'human' registered key, but '{}' ({}) is registered as 'agent'.",
+                    signer.key.key_id, signer.key.handle
+                ),
+            ));
+        }
+        Ok(Some(signer))
+    })
+}
+
+fn commit_gateway_audit(
+    state: &AppState,
+    signer: &crate::auth::store::VerifiedSigner,
+    outcome: &str,
+    result_summary: Value,
+) -> Result<u64, ApiError> {
+    with_store_view(state, |store| {
+        let store = store.ok_or_else(|| {
+            ApiError::new(503, "store_unavailable", "Operational store is not available.")
+        })?;
+        let entry = crate::auth::store::record_audit_entry(store, signer, outcome, result_summary)
+            .map_err(auth_api_error)?;
+        Ok(entry.seq)
+    })
+}
+
+fn api_auth_status(state: &AppState) -> ApiResult {
+    with_store_view(state, |store| match store {
+        Some(store) => {
+            let report = crate::auth::store::auth_status(store).map_err(auth_api_error)?;
+            Ok(http::json_ok(serde_json::to_value(report).map_err(|e| {
+                ApiError::internal(format!("cannot encode auth status: {e}"))
+            })?))
+        }
+        None => Ok(http::json_ok(json!({
+            "auth_mode": crate::auth::AuthMode::LocalUnsigned,
+            "store_id": Value::Null,
+            "registry_revision": 0,
+            "active_key_count": 0,
+            "total_key_count": 0,
+            "audit_count": 0,
+            "head_audit_sha256": Value::Null,
+            "supported_algorithms": crate::auth::SUPPORTED_ALGORITHMS,
+        }))),
+    })
+}
+
+fn api_auth_keys(state: &AppState) -> ApiResult {
+    with_store_view(state, |store| match store {
+        Some(store) => {
+            let (mode, keys) = crate::auth::store::list_keys(store).map_err(auth_api_error)?;
+            Ok(http::json_ok(json!({
+                "auth_mode": mode,
+                "store_id": store.store_id(),
+                "keys": keys,
+            })))
+        }
+        None => Ok(http::json_ok(json!({
+            "auth_mode": crate::auth::AuthMode::LocalUnsigned,
+            "store_id": Value::Null,
+            "keys": [],
+        }))),
+    })
+}
+
+fn api_auth_audit(state: &AppState, request: &Request) -> ApiResult {
+    let limit = request
+        .query_param("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 500))
+        .unwrap_or(100);
+    with_store_view(state, |store| match store {
+        Some(store) => {
+            let report = crate::auth::store::verify_audit_chain(store).map_err(auth_api_error)?;
+            let entries =
+                crate::auth::store::list_audit_entries(store, Some(limit)).map_err(auth_api_error)?;
+            Ok(http::json_ok(json!({
+                "auth_mode": report.auth_mode,
+                "store_id": report.store_id,
+                "verified": report.verified,
+                "registry_revisions": report.registry_revisions,
+                "audit_entries": report.audit_entries,
+                "findings": report.findings,
+                "entries": entries,
+            })))
+        }
+        None => Ok(http::json_ok(json!({
+            "auth_mode": crate::auth::AuthMode::LocalUnsigned,
+            "store_id": Value::Null,
+            "verified": true,
+            "registry_revisions": 0,
+            "audit_entries": 0,
+            "findings": [],
+            "entries": [],
+        }))),
+    })
+}
+
+fn api_auth_whoami(state: &AppState, request: &Request) -> ApiResult {
+    let header = request.header(crate::auth::SIGNATURE_HEADER).ok_or_else(|| {
+        ApiError::new(
+            401,
+            "auth_required",
+            "POST /api/auth/whoami requires a signed X-XDesign-Signature header.",
+        )
+    })?;
+    let envelope = crate::auth::envelope::SignedEnvelope::from_header_value(header)
+        .map_err(auth_api_error)?;
+    with_store_view(state, |store| {
+        let store = store.ok_or_else(|| {
+            ApiError::new(503, "store_unavailable", "Operational store is not initialized.")
+        })?;
+        let mode = crate::auth::store::auth_mode(store).map_err(auth_api_error)?;
+        if mode != crate::auth::AuthMode::SignedRequired {
+            return Err(ApiError::new(
+                409,
+                "auth_not_initialized",
+                "Project authentication is not enabled yet; run 'xdesign project auth init' on the host.",
+            ));
+        }
+        let verified = crate::auth::store::verify_envelope(
+            store,
+            &envelope,
+            "auth.whoami",
+            "project",
+            &request.body,
+            crate::auth::Role::Member,
+            false,
+        )
+        .map_err(auth_api_error)?;
+        Ok(http::json_ok(json!({
+            "verified": true,
+            "auth_mode": mode,
+            "store_id": store.store_id(),
+            "key_id": verified.key.key_id,
+            "handle": verified.key.handle,
+            "display_name": verified.key.display_name,
+            "device": verified.key.device,
+            "principal_kind": verified.key.principal_kind,
+            "role": verified.key.role,
+            "status": verified.key.status,
+            "alg": verified.key.alg,
+        })))
+    })
+}
+
+fn api_auth_key_add(state: &AppState, request: &Request) -> ApiResult {
+    let _write_guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let body = parse_json_body(request)?;
+    let object = body.as_object().ok_or_else(|| {
+        ApiError::bad_request("invalid_json", "The request body must be a JSON object.")
+    })?;
+    let registration: crate::auth::identity::IdentityRegistration =
+        if let Some(tok) = object.get("token").and_then(Value::as_str) {
+            crate::auth::identity::IdentityRegistration::from_token(tok).map_err(auth_api_error)?
+        } else if let Some(reg_val) = object.get("registration") {
+            let parsed: crate::auth::identity::IdentityRegistration =
+                serde_json::from_value(reg_val.clone()).map_err(|e| {
+                    ApiError::bad_request(
+                        "invalid_registration",
+                        format!("Malformed registration object: {e}"),
+                    )
+                })?;
+            parsed.verify().map_err(auth_api_error)?;
+            parsed
+        } else {
+            return Err(ApiError::bad_request(
+                "invalid_registration",
+                "Provide either 'token' or 'registration'.",
+            ));
+        };
+    let role = match object.get("role").and_then(Value::as_str) {
+        Some(raw) => crate::auth::Role::parse(raw).map_err(auth_api_error)?,
+        None => crate::auth::Role::Member,
+    };
+    let header = request.header(crate::auth::SIGNATURE_HEADER).ok_or_else(|| {
+        ApiError::new(
+            401,
+            "auth_required",
+            "Adding a key requires an owner-signed X-XDesign-Signature header.",
+        )
+    })?;
+    let envelope = crate::auth::envelope::SignedEnvelope::from_header_value(header)
+        .map_err(auth_api_error)?;
+    with_store_view(state, |store| {
+        let store = store.ok_or_else(|| {
+            ApiError::new(503, "store_unavailable", "Operational store is not initialized.")
+        })?;
+        let (added, audit) = crate::auth::store::add_key(
+            store,
+            &registration,
+            role,
+            &envelope,
+            &request.body,
+        )
+        .map_err(auth_api_error)?;
+        Ok(http::json_ok(json!({
+            "key": added,
+            "audit_seq": audit.seq,
+            "signed_by": {
+                "handle": audit.actor_handle,
+                "key_id": audit.envelope.key_id,
+                "role": audit.role,
+            }
+        })))
+    })
+}
+
+fn api_auth_key_revoke(state: &AppState, request: &Request) -> ApiResult {
+    let _write_guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let body = parse_json_body(request)?;
+    let object = body.as_object().ok_or_else(|| {
+        ApiError::bad_request("invalid_json", "The request body must be a JSON object.")
+    })?;
+    let key_id = required_string(object, "key_id")?;
+    let reason = optional_nonempty_string(object, "reason")?;
+    let header = request.header(crate::auth::SIGNATURE_HEADER).ok_or_else(|| {
+        ApiError::new(
+            401,
+            "auth_required",
+            "Revoking a key requires an owner-signed X-XDesign-Signature header.",
+        )
+    })?;
+    let envelope = crate::auth::envelope::SignedEnvelope::from_header_value(header)
+        .map_err(auth_api_error)?;
+    with_store_view(state, |store| {
+        let store = store.ok_or_else(|| {
+            ApiError::new(503, "store_unavailable", "Operational store is not initialized.")
+        })?;
+        let (revoked, audit) = crate::auth::store::revoke_key(
+            store,
+            &key_id,
+            reason.as_deref(),
+            &envelope,
+            &request.body,
+        )
+        .map_err(auth_api_error)?;
+        Ok(http::json_ok(json!({
+            "key": revoked,
+            "audit_seq": audit.seq,
+            "signed_by": {
+                "handle": audit.actor_handle,
+                "key_id": audit.envelope.key_id,
+                "role": audit.role,
+            }
+        })))
+    })
 }
 
 fn checkpoint_spawn_error(message: String) -> ApiError {
@@ -5388,6 +5958,42 @@ mod tests {
             lookup_asset(TEST_ASSETS, "/app.js"),
             AssetLookup::Found(_, "text/javascript; charset=utf-8")
         ));
+    }
+
+    #[test]
+    fn sysml_endpoint_inspects_model_and_wishes_read_only() {
+        let project = TestProject::new("sysml-board");
+        project.write(
+            "mbse/model/requirements.sysml",
+            b"package DemoReq {\n  requirement reqOne {\n    attribute rationale = \"Because.\";\n  }\n}\n",
+        );
+        project.write(
+            "mbse/model/architecture.sysml",
+            b"package DemoArch {\n  part def CoreEngine {\n    doc /* Main engine. */\n  }\n}\n",
+        );
+        project.write(
+            "mbse/model/traceability.sysml",
+            b"package DemoTrace {\n  satisfy reqOne by DemoArch::CoreEngine;\n}\n",
+        );
+        project.write(
+            "mbse/wishes/wish-0001.sysml",
+            b"package Wish0001 {\n  doc /* First wish. */\n  dependency d1 from Wish0001 to DemoReq::reqOne;\n}\n",
+        );
+        let state = test_state(&project, FakeLifecycle::default());
+        let data = ok_data(&get(&state, "/api/sysml"));
+        assert_eq!(data["summary"]["requirements"], 1);
+        assert_eq!(data["summary"]["satisfied_requirements"], 1);
+        assert_eq!(data["summary"]["components"], 1);
+        assert_eq!(data["summary"]["wish_files"], 1);
+        assert_eq!(data["requirements"][0]["name"], "reqOne");
+        assert_eq!(data["requirements"][0]["derived_by_wishes"], json!(["wish-0001"]));
+
+        let file_data = ok_data(&get_query(&state, "/api/sysml/file", "path=mbse/wishes/wish-0001.sysml"));
+        assert_eq!(file_data["package"], "Wish0001");
+
+        let (code, err) = error_code(&get_query(&state, "/api/sysml/file", "path=../Cargo.toml"));
+        assert_eq!(code, 400);
+        assert_eq!(err, "invalid_request");
         assert!(matches!(
             lookup_asset(TEST_ASSETS, "/wishes/wish-1"),
             AssetLookup::SpaIndex(_, "text/html; charset=utf-8")

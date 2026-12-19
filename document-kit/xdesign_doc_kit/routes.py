@@ -195,6 +195,8 @@ def validate_family(profile, children):
             historical = {
                 ("xdesign-sysml-docs", "1.0.0"): "1fc588f652dec5e36504b9a2c9046539857094177cdfb790d88626174d2926a6",
                 ("xdesign-sysml-docs", "1.1.0"): "e2b827c6e929f4a8d03344a91ca72f2eb837962e916d5e7f0487e315e1440cef",
+                ("xdesign-sysml-docs", "1.2.0"): "a4ab976f05769bff34f3b6d3acd0de1dafb728dcf372d099fc3ac938758cf698",
+                ("xdesign-sysml-docs", "1.3.0"): "cd07b9f3dc2b429dc485d9f401d072028b848d7c8d9144be67916a7d81e56f34",
             }
             if (
                 key not in historical

@@ -10,8 +10,9 @@ from pathlib import Path
 
 from xdesign_doc_kit import DocumentKitError, create_document
 
-KIT = Path(__file__).resolve().parents[1]
-REPO = KIT.parent
+DISTRIBUTION = Path(__file__).resolve().parents[1]
+KIT = DISTRIBUTION / "compatibility/v1.3.0"
+REPO = DISTRIBUTION.parent
 CACHE = Path(os.environ.get("XDESIGN_DOC_KIT_TEST_CACHE", str(REPO / "cache/document-kit-bilingual-tests")))
 EVIDENCE = Path(os.environ.get("XDESIGN_DOC_KIT_BILINGUAL_EVIDENCE", str(CACHE / "evidence")))
 ZERO = "0" * 64

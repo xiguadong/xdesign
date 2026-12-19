@@ -54,12 +54,20 @@ The record definitions and revision semantics are specified in
 
 <a id="b10"></a>
 
-### 1.4 Architecture drivers
+### 1.4 Guiding principles and architecture drivers
 
-The leading drivers are traceability of each wish, independence of reusable model
-content, authorization at the current artifact revision, and a repeatable split between
-fixed checks and engineering judgment. They produced the `XDesign` composition, the
-`Trace`/`FlowExecution`/`StageRecord` record hierarchy, and the `Checkpoint`/`Checker`
+Three foundational engineering principles govern the architecture and evolution of xdesign:
+
+| Principle | Meaning | Architectural realization |
+| --- | --- | --- |
+| **Divide and Conquer** | Decompose complex systems and wishes into bounded, single-authority units so concerns do not conflate or drift | Project MBSE model (`mbse/model/`) is independent of per-wish traces ([A02](index.md#a02)); normative specifications stay separate from immutable operational records (`ProjectStore`); one home per fact governs documentation (`docs/AGENTS.md`); flows compose stages, subflows, components, and interfaces; external project management (boards, scheduling, worker orchestration) remains separate from systems engineering authority |
+| **Observability Enables Control** | Humans can reliably steer, optimize, verify, or negotiate a project only when dedicated observation instruments make outcomes, rule compliance, design structure, and progress directly visible and verifiable | Covers four human-facing observation planes grounded in revision-bound, re-openable evidence: (1) **delivery-target & product observability** — objective benchmarks, stage-level measurements, and correctness oracles proving both target gains and preserved correctness; (2) **process & compliance observability** — visual operator views (`xdesign web`, lifecycle/gate boards, trace slices) plus explicit disclosure of `failed`, `unevaluated`, and `workspace_changes` so humans can directly inspect whether every wish-to-implementation stage followed its rules; (3) **design & documentation observability** — model-rendered multi-viewpoint diagrams, navigable docs, and `DocSection`/`DocFigure` locators ([D27–D28](../interfaces/documentation-contract.md#d27)); and (4) **project-execution observability** — external project boards and visible execution surfaces. Revision snapshots (`artifactRevision`, SHA-256) and `evidenceUris` ([E03–E04](../design/evidence-and-revisions.md#e03)) keep every view truthful and re-examinable |
+| **Experience + Discipline (Semantic Rules and Syntactic Rules)** | Pair deterministic engineering discipline with explicit, auditable domain judgment—and let mature experience crystallize into repeatable rules without conflating the two authorities | **Discipline (syntactic rules)** fixes objective structural, model, link, build, and record invariants in deterministic scripts (`CheckKind::syntactic`, `JudgeAuthority::script`); **experience (semantic rules)** captures domain trade-offs, design adequacy, and stakeholder intent through explicit criteria and authorized reviewers (`CheckKind::semantic`, `JudgeAuthority::agent` or `human`, [F02](../design/adapters.md#f02)); reusable definitions live in the checkpoint library ([D97](../design/checkpoint-library.md#d97)); syntactic checks never replace semantic judgment, and delivery-target authority remains with humans |
+
+Derived from these principles, the leading drivers are traceability of each wish, independence
+of reusable model content, authorization at the current artifact revision, and a repeatable
+split between fixed checks and engineering judgment. They produced the `XDesign` composition,
+the `Trace`/`FlowExecution`/`StageRecord` record hierarchy, and the `Checkpoint`/`Checker`
 split. Documentation readability and model/document locators later shaped the view and
 metadata contract ([D27–D31](../interfaces/documentation-contract.md#d27)). The project
 has not assigned numerical priorities or weights to these drivers.

@@ -1,0 +1,71 @@
+{
+  "profile_id": "xdesign-sysml-docs",
+  "version": "2.0.0",
+  "contract_digest_version": "4",
+  "language": "en",
+  "document_class": "architecture",
+  "name": "pulsecore-pipeline",
+  "template_id": "subsystem-pipeline",
+  "metadata": {
+    "title": "PulseCore Compiler Pipeline Architecture",
+    "status": "designed-only",
+    "revision": "1",
+    "model_sources": [
+      "mbse/model/pulsecore.sysml"
+    ],
+    "related_links": [
+      {
+        "label": "Partitioning",
+        "target": "#C01"
+      },
+      {
+        "label": "Stage Mechanics & IRs",
+        "target": "#C02"
+      },
+      {
+        "label": "Verification Gates",
+        "target": "#C03"
+      }
+    ],
+    "trace": {
+      "requirements": [
+        "docs/requirements/pulsecore-requirements.md#R01"
+      ],
+      "design": [
+        "docs/design/pulseir-opset.md#D01"
+      ]
+    },
+    "diagrams": [
+      {
+        "id": "C01-1",
+        "kind": "mermaid",
+        "concern": "pipeline-stages",
+        "model_view": "PulseCoreModel::CompilerPipeline",
+        "status": "designed-only",
+        "limits": "Logical stage topology; concrete pass implementations live in module design."
+      }
+    ]
+  },
+  "sections": {
+    "design": {
+      "anchor": "C01",
+      "content": "The `PulseCore` compiler splits into three execution-frequency bands so dynamic-shape inference never repeats load-time work or cache-hit compilation:\n\n- **Load-time pipeline (Stages 1–3, once per model):** Parses input models, verifies operator schemas and target support, partitions `If/Else` regions, and packs shape-invariant weights once into `.pwpk`.\n- **Per-request dynamic planner (Stage 4, every request):** Specializes active regions for the concrete input shape, plans zero-copy `DeviceArena` offsets, and queries the versioned `.pmc` cache.\n- **Cache-miss NPU optimizer & codegen (Stages 5–7, miss only):** Runs Schedule DSL tiling, on-chip memory (OCM) allocation, multi-EU scheduling, and target plugin encoding only when no valid cache entry exists.\n\n```mermaid\nflowchart TB\n    classDef load fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef dyn fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef miss fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065\n    classDef cache fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    subgraph P_LOAD[\"Load Time (Once per Model)\"]\n        S1[\"Stage 1-2: Import, IrVerifier & Region Split\"]:::load\n        S3[\"Stage 3: Target Support Check & Shared .pwpk Pack\"]:::load\n        S1 --> S3\n    end\n\n    subgraph P_REQ[\"Per-Request (Dynamic Graph)\"]\n        S4[\"Stage 4: Concrete Shape, Arena & ExecPlanIR\"]:::dyn\n        KEY{\"Lookup .pmc Cache\"}:::cache\n        S4 --> KEY\n    end\n\n    subgraph P_MISS[\"First Compile Only (Cache Miss)\"]\n        S5[\"Stage 5-6: Schedule DSL, OCM & Multi-EU -> EuTaskIR\"]:::miss\n        S7[\"Stage 7: Target Codegen Plugin & Offline Verify\"]:::miss\n        S5 --> S7\n    end\n\n    S8[\"Stage 8: Standalone Hetero Runtime\"]:::cache\n\n    S3 --> S4\n    KEY -->|\"Cache Hit\"| S8\n    KEY -->|\"Cache Miss\"| S5\n    S7 -->|\"Write Back .pmc\"| S8\n```\n\n> **Figure C01-1 — Three-Band Compiler Pipeline:** Load-time stages run once per model, Stage 4 handles per-request dynamic shapes and cache lookup, and Stages 5–7 execute only on cache misses.\n\n| Band | Stages | Trigger Frequency | Primary Output |\n| --- | --- | --- | --- |\n| **Load-Time Frontend** | Stage 1–3 | Once per model load | Verified `PulseIR`, region graph, shared `.pwpk` weights |\n| **Dynamic Planner** | Stage 4 | Every inference request | Outer heterogeneous `ExecPlanIR` (DDR-only view) |\n| **NPU Optimizer & Codegen** | Stage 5–7 | Cache-miss NPU subgraphs only | Inner `EuTaskIR` and opaque target `.pmc` payload |"
+    },
+    "stages": {
+      "anchor": "C02",
+      "content": "### 2.1 Explicit Two-Layer Task IR Boundary\n\nTo keep heterogeneous host scheduling cleanly decoupled from chip-private hardware queues, the pipeline enforces two distinct task IRs:\n\n- **Outer `ExecPlanIR` (Stage 4 output):** Sees only DDR arena buffers, NPU/DSP/CPU dispatch nodes, parameterized cache coherency barriers, and lazy `If/Else` predicates; completely unaware of on-chip OCM or local SRAM.\n- **Inner `EuTaskIR` (Stage 5–6 output):** Scoped to a single NPU subgraph; expresses chip-agnostic `DmaTask`, `LocalPrefetchTask`, `ComputeTask`, and deadlock-checked `SyncTask` primitives over a three-tier memory view (`DDR` / `OCM` / `LOCAL_SRAM`).\n\n### 2.2 Stage Responsibilities\n\n1. **Stage 1–2 (Import & Verification):** Pluggable importers emit pure `PulseIR` and immediately pass through `IrVerifier` (`OpRegistry`-driven schema and symbolic shape checks) before region splitting.\n2. **Stage 3 (Dispatch & Weight Packing):** Verifies every NPU operator against the active plugin's `TargetOpRegistry` dtype/attribute matrix, forbids silent CPU fallback, and delegates static-channel weight packing to the plugin once.\n3. **Stage 4 (Dynamic Planning):** Evaluates `If/Else` conditions lazily (untaken branches perform zero compile, zero allocation, zero execution) and packs DDR activation lifetimes into a grow-only arena.\n4. **Stage 5–7 (Schedule DSL, Multi-EU & Codegen):** Consumes a validated `SchedulePlan` to fuse and tile operators within plugin-declared OCM limits, statically checks sync DAGs, and emits bit-identical `.pmc` artifacts via the target plugin."
+    },
+    "gates": {
+      "anchor": "C03",
+      "content": "### 3.1 Three-Tier Offline Verification Pyramid\n\n| Tier | Scope | Checked Invariants | Chip Coupling |\n| --- | --- | --- | --- |\n| **Layer 1: Generic IR Checks** | `PulseIR`, `ExecPlanIR`, `EuTaskIR` | Op schema & shape soundness, output-tile coverage, zero read/write races, deadlock-free sync DAG, OCM reserve protection. | 100% chip-agnostic |\n| **Layer 2: Target Hardware Checks** | Stage 7 plugin encoder | Legal target dtype/layout matrix, register constraint checks, hazard spacing, relocation bounds. | Encapsulated inside target plugin |\n| **Layer 3: Numerical & Regression** | Reference oracle & board runs | Numerical tolerance against chip-agnostic reference forward and multi-input race regression. | Parameterized tolerance |\n\n### 3.2 Red Lines and Error Policy\n\n- **Controlled degradation must stay numerically equivalent and observable:** OCM fallback ladders (fused -> double-buffered -> single-buffered -> weight streaming) and online cache-format upgrades are allowed only when they preserve numerical equivalence and emit structured trace events.\n- **Red-line violations fail fast:** Untrusted weight paths, schema mismatches, unsupported target dtypes, silent CPU fallbacks, OCM reserve violations, and sync cycles abort immediately with stage, operator, and remediation diagnostics."
+    }
+  },
+  "models": [
+    {
+      "pack": "catalog/shared/mixed/mbse/model/pulsecore.sysml",
+      "target": "mbse/model/pulsecore.sysml"
+    }
+  ],
+  "figures": [],
+  "expected_document": "catalog/entries/subsystem-pipeline/en/example.md"
+}

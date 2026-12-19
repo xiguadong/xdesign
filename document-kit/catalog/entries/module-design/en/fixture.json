@@ -1,0 +1,96 @@
+{
+  "profile_id": "xdesign-sysml-docs",
+  "version": "2.0.0",
+  "contract_digest_version": "4",
+  "language": "en",
+  "document_class": "design",
+  "name": "pulseir-opset",
+  "template_id": "module-design",
+  "metadata": {
+    "title": "PulseIR Core, OpSpec and Orthogonal Registry Design",
+    "status": "designed-only",
+    "revision": "1",
+    "model_sources": [
+      "mbse/model/pulsecore.sysml"
+    ],
+    "related_links": [
+      {
+        "label": "Physical Boundaries",
+        "target": "#D01"
+      },
+      {
+        "label": "Registries",
+        "target": "#D02"
+      },
+      {
+        "label": "Validation Gates",
+        "target": "#D03"
+      },
+      {
+        "label": "Source Projection",
+        "target": "#D04"
+      }
+    ],
+    "trace": {
+      "requirements": [
+        "docs/requirements/pulsecore-requirements.md#R01"
+      ],
+      "architecture": [
+        "docs/architecture/pulsecore-pipeline.md#C02"
+      ],
+      "verification": [
+        "docs/verification/pulsecore-verification.md#V02"
+      ]
+    },
+    "diagrams": [
+      {
+        "id": "D01-1",
+        "kind": "svg",
+        "asset": "assets/module-layering.svg",
+        "concern": "physical-module-layering",
+        "model_view": "PulseCoreModel::PulseIRCore",
+        "status": "renderable-now; designed-only",
+        "limits": "Module dependency direction only; excludes CMake build flags."
+      },
+      {
+        "id": "D03-1",
+        "kind": "mermaid",
+        "concern": "validation-gates",
+        "model_view": "PulseCoreModel::OpRegistry",
+        "status": "designed-only",
+        "limits": "Shows mandatory three-gate sequence; excludes individual operator math rules."
+      }
+    ]
+  },
+  "sections": {
+    "boundaries": {
+      "anchor": "D01",
+      "content": "To prevent `ir/` headers from absorbing parser formats, chip-private alignment flags, and reference forward math, the IR and operator subsystem is physically partitioned into six single-responsibility modules:\n\n![PulseIR Physical Module Layering](assets/module-layering.svg)\n\n> **Figure D01-1 — PulseIR Physical Module Layering:** Dependency arrows point strictly inward toward `ir/` and `opset/`, isolating importers, optional reference evaluators, generic passes, and per-SoC target plugins.\n\n| Module Directory | Owns (Single Authority) | Strictly Forbidden (Anti-Pollution Wall) |\n| --- | --- | --- |\n| `ir/` | Pure graph data: `DType`, `SymDim`, `QuantParam`, `Tensor`, `OpNode`, `Region`, `Graph`. | ONNX/GGUF parser enums, chip-private fields, Pass logic, reference `forward()` math, file I/O. |\n| `opset/` | Declarative `OpSpec`, global `OpRegistry`, `IrVerifier`, and per-family `verify_schema` / `infer_shape_dtype`. | Target-chip dtype limits, vendor headers, hardware register constants. |\n| `importers/` | Format readers (`onnx/`, `safetensors/`, `gguf/`) mapping external models into `PulseIR`. | Bypassing `IrVerifier` or mutating global operator definitions. |\n| `passes/` | Chip-agnostic passes (region split, dispatch, arena, side tables). | Hardcoded node-name checks, ad-hoc string `if/else` op tables, chip constants. |\n| `reference/` | Optional chip-agnostic `FP64` forward evaluators and accuracy-bisect hooks. | Linking into production thin runtime binaries. |\n| `targets/<soc>/` | Per-chip `TargetOpRegistry` (legal dtype matrix, layout/attribute checker) and private `SideTable` hooks. | Mutating global `OpRegistry` singletons or importing sibling SoC headers. |"
+    },
+    "model": {
+      "anchor": "D02",
+      "content": "### 2.1 Two Orthogonal Registries\n\nChip-agnostic operator semantics and chip-specific hardware support evolve independently and therefore live in two orthogonal registries:\n\n1. **Global `OpRegistry` (`OpSpec`, chip-agnostic):** Unifies built-in and custom operators. Each `OpSpec` declares input/constant/optional/output slot schemas, attribute whitelist with types and defaults, quantization metadata rules, semantic tags, `verify_schema()`, `infer_shape_dtype()` (supporting `SymDim`), and an optional reference forward hook registered from `reference/`.\n2. **Per-Plugin `TargetOpRegistry` (isolated by `(target_id, op_type)`):** Unlike global-singleton overrides, every SoC plugin owns its own registry table declaring legal `(in_dtype, weight_dtype, bias_dtype, out_dtype)` combinations, supported tensor layouts, `check_target_support()` hardware bounds (e.g., max kernel/stride), and chip-specific normalization hooks whose outputs are stored in a pass-local `SideTable` rather than mutating `OpNode`."
+    },
+    "lifecycle": {
+      "anchor": "D03",
+      "content": "To eliminate the implicit assumption that upstream models are always well-formed, every model traverses three mandatory fail-fast verification gates:\n\n```mermaid\nflowchart LR\n    classDef imp fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef gate fill:#FFFBEB,stroke:#D97706,stroke-width:1.8px,color:#451A03\n    classDef ok fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    RAW[\"External Model<br/>ONNX / Safetensors / GGUF\"]:::imp\n    G1[\"Gate 1: Importer Sandbox<br/>Version, Path & Byte Bounds\"]:::gate\n    G2[\"Gate 2: IrVerifier (OpRegistry)<br/>DAG/SSA, OpSpec Schema & SymDim Shape\"]:::gate\n    G3[\"Gate 3: TargetSupportVerifier<br/>Per-SoC Dtype Matrix & HW Bounds\"]:::gate\n    READY[\"Verified PulseIR Ready for Stage 4\"]:::ok\n\n    RAW --> G1 --> G2 --> G3 --> READY\n```\n\n> **Figure D03-1 — Mandatory Three-Gate Input Verification Chain:** Malformed weight files, invalid operator schemas/shapes, and unsupported target chip dtypes are rejected deterministically before scheduling begins.\n\n- **Ownership & lifetime:** `Graph` owns `Tensor` and `OpNode` arenas by value; `OpRegistry` entries are immutable after process initialization; per-pass chip normalization outputs live in transient `SideTable` objects freed when the compilation request ends.\n- **Failure policy:** Any gate failure aborts compilation with structured diagnostics (`gate`, `op_name`, `op_type`, `reason`) and leaves active sessions untouched."
+    },
+    "projection": {
+      "anchor": "D04",
+      "content": "| Design Element | Planned Source Path | Planned Verification Hook |\n| --- | --- | --- |\n| `PulseIRCore` | `include/pulse/ir/graph.hpp`, `src/ir/graph.cpp` | `VER-IR-01` (header-isolation static check & DAG invariants) |\n| `OpRegistry` & `IrVerifier` | `include/pulse/opset/op_registry.hpp`, `src/opset/ir_verifier.cpp` | `VER-IR-02` (negative schema, missing slot, and shape-mismatch tests) |\n| `TargetOpRegistry` | `include/pulse/spi/target_op_registry.hpp`, `src/targets/<soc>/op_support.cpp` | `VER-IR-03` (multi-SoC concurrent dtype matrix & rejection tests) |"
+    }
+  },
+  "models": [
+    {
+      "pack": "catalog/shared/mixed/mbse/model/pulsecore.sysml",
+      "target": "mbse/model/pulsecore.sysml"
+    }
+  ],
+  "figures": [
+    {
+      "pack": "catalog/shared/mixed/assets/module-layering.svg",
+      "target": "docs/design/assets/module-layering.svg"
+    }
+  ],
+  "expected_document": "catalog/entries/module-design/en/example.md"
+}

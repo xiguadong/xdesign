@@ -1352,3 +1352,36 @@ checks, and original 1.1 packs remain explicitly selectable after a later releas
 A different 1.1 release, unknown identity, unmanaged-page update, stale fixture,
 or unapproved comparison fails closed without migration or silent refresh.
 
+## 10. Schema 2.0 reader-first contract (`xdesign-sysml-docs@2.0.0`, digest version `"4"`)
+
+Schema 2.0 retains the same six public operations (`get_contract`, `plan_document`,
+`create_document`, `update_section`, `attach_figure`, `check_documents`) across
+Python, JSON CLI, and stdio MCP while redesigning managed documents for human
+engineers:
+
+- **YAML frontmatter identity and metadata**: Managed documents begin with a
+  deterministic `--- ... ---` frontmatter block holding `document_kit` (`profile`,
+  `class`, `template`, `language`, `contract_sha256`, `digest_version: "4"`),
+  `status`, `revision`, `model_sources`, optional `trace`, and optional `diagrams`.
+- **Clean narrative body**: `sections[key]` takes `{"anchor": "...", "content": "..."}`
+  with no per-section `**Field:**` boilerplate and no raw JSON in prose.
+  Optional `metadata.related_links` (`[{"label": ..., "target": ...}]`) renders as one
+  concise top navigation line below `# Title`.
+- **Six focused bilingual templates**: `system-requirements`, `architecture-overview`,
+  `subsystem-pipeline`, `module-design`, `boundary-protocol`, and `verification-plan`
+  (each with `en` and `zh-CN` `template.md`, `guide.md`, `example.md`, `fixture.json`,
+  plus `anti_scope` and `design_questions`).
+- **One-line causal captions + SVG/Mermaid `attach_figure`**: `attach_figure` accepts
+  `{"title", "caption", "model_view", "status", "limits"}` plus either `"asset"`
+  (`assets/<slug>.svg`) or `"mermaid"` (raw Mermaid source), optional `"companions"`
+  and `"concern"`. It writes machine metadata into frontmatter `diagrams:` and appends
+  only the visual block plus a single-line caption to the body.
+- **Deterministic readability checks**: `check_documents` adds `mermaid-subgraph-edge`,
+  `mermaid-node-overload`, `markdown-two-space-nested-list`, `diagram-caption-missing`,
+  `diagram-caption-bloat`, `diagram-metadata-mismatch`, `body-form-field-bloat`, and
+  `raw-json-in-body`, and returns `design_review_checklist` (`anti_scope` and
+  `design_questions`) per checked v2 page.
+- **Backward compatibility**: `compatibility/v1.0.0`, `v1.1.0`, `v1.2.0`, and `v1.3.0`
+  remain byte-exact and selectable, and mixed registries validate without migration.
+
+

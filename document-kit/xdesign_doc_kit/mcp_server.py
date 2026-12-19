@@ -33,7 +33,7 @@ class BoundMCPServer(MCPServer):
     async def call_tool(self, name, arguments, context=None):
         # Preflight raw JSON before SDK coercion or live pack reads. This keeps
         # all request-shape errors in the same public envelope as Python/CLI.
-        if _binding is not None and _binding.schema_version in ("1.2", "1.3") and name in (
+        if _binding is not None and _binding.schema_version in ("1.2", "1.3", "2.0") and name in (
             "get_contract", "plan_document", "create_document", "update_section",
             "attach_figure", "check_documents",
         ):
@@ -45,7 +45,7 @@ class BoundMCPServer(MCPServer):
                 raise _tool_error(core.DocumentKitError("invalid-request", str(error))) from error
             from .structured import preflight
             try:
-                preflight(name, **{key:value for key,value in arguments.items() if key not in selectors})
+                preflight(name, schema_version=_binding.schema_version, **{key:value for key,value in arguments.items() if key not in selectors})
             except core.DocumentKitError as error:
                 raise _tool_error(error) from error
         return await super().call_tool(name, arguments, context)
@@ -345,8 +345,8 @@ def selected_template_resource(document_class: str, template_id: str) -> str:
 def language_template_resource(document_class: str, template_id: str, language: str) -> str:
     """Exact template bytes for an explicitly selected language."""
     contract = _resource_contract()
-    if contract["profile"]["schema_version"] != "1.3":
-        raise _resource_failure(core.DocumentKitError("invalid-request", "Language-addressed resources require schema 1.3"))
+    if contract["profile"]["schema_version"] not in ("1.3", "2.0"):
+        raise _resource_failure(core.DocumentKitError("invalid-request", "Language-addressed resources require schema 1.3 or 2.0"))
     entries = {entry["template_id"]: entry for entry in contract["catalog"]["entries"]}
     entry = entries.get(template_id)
     if entry is None or entry["document_class"] != document_class:
@@ -361,8 +361,8 @@ def language_template_resource(document_class: str, template_id: str, language: 
 def entry_resource(template_id: str, language: str, resource_kind: str) -> str:
     """Exact bytes for a declared template, guide, example, or fixture variant."""
     contract = _resource_contract()
-    if contract["profile"]["schema_version"] != "1.3":
-        raise _resource_failure(core.DocumentKitError("invalid-request", "Language-addressed resources require schema 1.3"))
+    if contract["profile"]["schema_version"] not in ("1.3", "2.0"):
+        raise _resource_failure(core.DocumentKitError("invalid-request", "Language-addressed resources require schema 1.3 or 2.0"))
     try:
         return _declared_resource_text(contract, template_id, language, resource_kind)
     except core.DocumentKitError as error:

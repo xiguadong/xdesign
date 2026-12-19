@@ -12,6 +12,15 @@ package, timeline, and swimlane diagrams together on one page. Use the
 [documentation map](docs/index.md) for detailed specifications. Current capability status
 and evidence are maintained in [docs/records/status.md](docs/records/status.md).
 
+### Guiding principles
+
+xdesign is built on three engineering principles (detailed in
+[docs/architecture/system-context.md#b10](docs/architecture/system-context.md#b10)):
+
+1. **Divide and Conquer** — separate reusable system models from per-wish traces, normative specifications from immutable records, one fact to one owning home, and project management from systems engineering truth.
+2. **Observability Enables Control** — equip humans with direct observation instruments across delivery targets (metrics and correctness oracles), wish-to-implementation compliance (visual stage/gate and trace views), architecture/design views, and project progress, all grounded in revision-bound evidence and honest disclosure of drift and unevaluated checks.
+3. **Experience + Discipline (Semantic Rules and Syntactic Rules)** — pair deterministic scripted checks (syntactic discipline) with explicit criteria-backed agent/human judgments (semantic experience), letting mature experience harden into repeatable rules while keeping delivery-target decisions under human authority.
+
 ## xdesign CLI
 
 ### Environment installation

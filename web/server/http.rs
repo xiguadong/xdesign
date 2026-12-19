@@ -19,6 +19,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 const REASON_OK: &str = "OK";
 const REASON_BAD_REQUEST: &str = "Bad Request";
+const REASON_UNAUTHORIZED: &str = "Unauthorized";
+const REASON_FORBIDDEN: &str = "Forbidden";
 const REASON_NOT_FOUND: &str = "Not Found";
 const REASON_METHOD_NOT_ALLOWED: &str = "Method Not Allowed";
 const REASON_CONFLICT: &str = "Conflict";
@@ -128,6 +130,8 @@ impl Response {
         match self.status {
             200 => REASON_OK,
             400 => REASON_BAD_REQUEST,
+            401 => REASON_UNAUTHORIZED,
+            403 => REASON_FORBIDDEN,
             404 => REASON_NOT_FOUND,
             405 => REASON_METHOD_NOT_ALLOWED,
             409 => REASON_CONFLICT,

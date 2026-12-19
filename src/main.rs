@@ -284,8 +284,38 @@ fn main() {
             }
         }
     }
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("identity" | "project" | "key" | "audit" | "target" | "whoami")
+    ) {
+        let (reply, code) = match args[1].as_str() {
+            "identity" => xdesign::auth::cli::dispatch_identity(&args[2..]),
+            "project" => xdesign::auth::cli::dispatch_project(&args[2..]),
+            "key" => xdesign::auth::cli::dispatch_key(&args[2..]),
+            "audit" => xdesign::auth::cli::dispatch_audit(&args[2..]),
+            "target" => xdesign::auth::cli::dispatch_target(&args[2..]),
+            "whoami" => xdesign::auth::cli::dispatch_whoami(&args[2..]),
+            _ => unreachable!(),
+        };
+        let rendered = serde_json::to_string_pretty(&reply).expect("JSON auth response");
+        if reply["ok"] == true {
+            println!("{rendered}");
+        } else {
+            eprintln!("{rendered}");
+        }
+        std::process::exit(code);
+    }
     if args.get(1).map(String::as_str) == Some("checkpoint") {
-        let (reply, code) = xdesign::checkpoint::cli::dispatch(&args[2..]);
+        let (reply, code) = match xdesign::auth::cli::has_remote_selector(&args[2..]) {
+            Ok(Some((url, key))) => {
+                xdesign::auth::cli::dispatch_remote_checkpoint(&args[2..], &url, key.as_deref())
+            }
+            Ok(None) => xdesign::checkpoint::cli::dispatch(&args[2..]),
+            Err(err) => (
+                serde_json::json!({"ok": false, "error": {"code": err.code, "message": err.message}}),
+                2,
+            ),
+        };
         println!(
             "{}",
             serde_json::to_string(&reply).expect("JSON checkpoint response")
@@ -306,6 +336,22 @@ fn main() {
         args.get(1).map(String::as_str),
         Some("init" | "next" | "check" | "inspect")
     ) {
+        match xdesign::auth::cli::has_remote_selector(&args[1..]) {
+            Ok(Some((url, key))) => {
+                let (reply, code) =
+                    xdesign::auth::cli::dispatch_remote_stage(&args[1..], &url, key.as_deref());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reply).expect("JSON remote response")
+                );
+                std::process::exit(code);
+            }
+            Err(err) => {
+                eprintln!("xdesign: {err}");
+                std::process::exit(2);
+            }
+            Ok(None) => {}
+        }
         match stage_cli::dispatch(&args[1..]) {
             Ok((reply, code)) => {
                 println!(

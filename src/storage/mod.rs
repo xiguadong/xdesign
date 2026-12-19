@@ -267,6 +267,14 @@ impl RsStore {
         result
     }
 
+    pub fn store_id(&self) -> &str {
+        &self.store_id
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn info(&self) -> Result<RsStoreInfo, RsStoreError> {
         let _lease = self.access(false)?;
         db::info(self)
