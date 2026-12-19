@@ -1323,6 +1323,7 @@ fn run_check(
     let supplied = validate_result(result.as_ref(), &stored, &loaded)?;
     let collection = work::collect(
         stored.work.stage(loaded.current().stage_id())?,
+        &stored.plan,
         loaded.current(),
         &supplied,
     )?;

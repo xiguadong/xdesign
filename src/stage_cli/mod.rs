@@ -257,7 +257,7 @@ fn response(stored: &Stored, run: &RsFlowRun) -> Result<Value, String> {
     } else {
         let visit = run.current();
         let work = stored.work.stage(visit.stage_id())?;
-        let collection = work::collect(work, visit, &[])?;
+        let collection = work::collect(work, run.plan(), visit, &[])?;
         let assessments = current_assessments(run);
         let mut corrections = collection.diagnostics.clone();
         corrections.extend(
@@ -492,6 +492,7 @@ fn check_legacy(id: &str, result_uri: Option<&str>) -> Result<(Value, i32), Stag
     let supplied = validate_result(result.as_ref(), &initial, &initial_run)?;
     let observed = work::collect(
         initial.work.stage(initial_run.current().stage_id())?,
+        &initial.plan,
         initial_run.current(),
         &supplied,
     )?;
@@ -508,6 +509,7 @@ fn check_legacy(id: &str, result_uri: Option<&str>) -> Result<(Value, i32), Stag
     let supplied = validate_result(result.as_ref(), &stored, &loaded)?;
     let collection = work::collect(
         stored.work.stage(loaded.current().stage_id())?,
+        &stored.plan,
         loaded.current(),
         &supplied,
     )?;
