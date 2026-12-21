@@ -614,7 +614,8 @@ impl RsProcessCheck {
                 })
             }) || checker.bundle.is_some()
                 && uri == &format!("{report_uri}.execution.json");
-            if (stage == "requirements" || stage == "design")
+            if plan_json["plan_id"] == "designedSimpleFlow"
+                && (stage == "requirements" || stage == "design")
                 && !executor_input
                 && uri.as_str() != wish_model
                 && uri.as_str() != run_record
@@ -669,7 +670,9 @@ impl RsProcessCheck {
                         "runtime run record JSON" => inputs.contains(run_record),
                         "retained plan serialization" => inputs.contains(plan_uri),
                         "recorded artifact URIs" => {
-                            let source_visits: Vec<_> = if stage == "implement" {
+                            let source_visits: Vec<_> = if stage == "implement"
+                                || plan_json["plan_id"] == "designedDevFlow"
+                            {
                                 vec![visit_json]
                             } else {
                                 record["visits"]

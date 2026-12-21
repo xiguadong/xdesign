@@ -1,5 +1,5 @@
 use super::{
-    plan::{sha256_bytes, valid_digest, valid_relative_path, RsFlowPlan},
+    plan::{sha256_bytes, valid_digest, valid_relative_path, RsCheckpointSpec, RsFlowPlan},
     status::{RsCheckpointOutcome, RsGateError, RsJudgeAuthority, RsStageStatus},
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,63 @@ pub struct RsActivityEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RsCriterionVerdict {
+    pub criterion_index: u32,
+    pub outcome: RsCheckpointOutcome,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_refs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsRuleCandidate {
+    pub stage_id: String,
+    pub suggested_rule_id: String,
+    pub condition: String,
+    pub counterexample_hint: String,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsJudgeVerdict {
+    pub authority: RsJudgeAuthority,
+    pub identity: String,
+    pub outcome: RsCheckpointOutcome,
+    pub rationale: String,
+    pub artifact_snapshot_digest: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criterion_verdicts: Vec<RsCriterionVerdict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_of_scope_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crystallize_candidates: Vec<RsRuleCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_lane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_return_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub arbiter: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsReturnContext {
+    pub from_stage_id: String,
+    pub from_visit_index: u32,
+    pub failed_checkpoint_ids: Vec<String>,
+    pub reasons: Vec<String>,
+    pub occurred_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsAssessmentEntry {
     pub checkpoint_id: String,
     pub evaluated_revision: u32,
@@ -39,6 +96,8 @@ pub struct RsAssessmentEntry {
     pub assessor: String,
     pub rationale: String,
     pub evidence_uris: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub judge_verdicts: Vec<RsJudgeVerdict>,
 }
 
 impl RsAssessmentEntry {
@@ -58,6 +117,7 @@ impl RsAssessmentEntry {
             assessor: "unavailable".into(),
             rationale: format!("{error:?}"),
             evidence_uris: vec![],
+            judge_verdicts: vec![],
         }
     }
 }
@@ -75,6 +135,8 @@ pub struct RsStageVisit {
     pub(crate) artifact_snapshots: BTreeMap<String, String>,
     activities: Vec<RsActivityEntry>,
     assessments: Vec<RsAssessmentEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) returned_from: Option<RsReturnContext>,
 }
 
 /// Canonical snapshot: sorted URI, NUL, lowercase SHA-256, LF.
@@ -114,7 +176,17 @@ impl RsStageVisit {
             artifact_snapshots: BTreeMap::new(),
             activities: vec![],
             assessments: vec![],
+            returned_from: None,
         }
+    }
+    pub(crate) fn returned(stage_id: String, visit_index: u32, context: RsReturnContext) -> Self {
+        let mut visit = Self::pending(stage_id, visit_index);
+        visit.status = RsStageStatus::Active;
+        visit.returned_from = Some(context);
+        visit
+    }
+    pub fn returned_from(&self) -> Option<&RsReturnContext> {
+        self.returned_from.as_ref()
     }
     pub fn stage_id(&self) -> &str {
         &self.stage_id
@@ -134,9 +206,12 @@ impl RsStageVisit {
     pub fn artifact_digests(&self) -> &[RsArtifactDigest] {
         &self.artifact_digests
     }
-    /// Completed visits retain their assessed bytes independently of live sources.
+    /// Completed and rejected visits retain their assessed bytes independently of live sources.
     pub fn retained_artifact_uri<'a>(&'a self, uri: &'a str) -> &'a str {
-        if self.status == RsStageStatus::Completed {
+        if matches!(
+            self.status,
+            RsStageStatus::Completed | RsStageStatus::Rejected
+        ) {
             self.artifact_snapshots
                 .get(uri)
                 .map(String::as_str)
@@ -251,8 +326,7 @@ impl RsStageVisit {
         );
         self.assessments.push(assessment);
     }
-    pub fn completion_authorized(&self, plan: &RsFlowPlan) -> bool {
-        let required = plan.checkpoints_of(&self.stage_id);
+    pub fn completion_authorized_for(&self, required: &[&RsCheckpointSpec]) -> bool {
         if required.is_empty() {
             return false;
         }
@@ -268,5 +342,9 @@ impl RsStageVisit {
                     && a.evaluated_snapshot_digest == self.artifact_snapshot_digest
             })
         })
+    }
+    pub fn completion_authorized(&self, plan: &RsFlowPlan) -> bool {
+        let required = plan.checkpoints_of(&self.stage_id);
+        self.completion_authorized_for(&required)
     }
 }

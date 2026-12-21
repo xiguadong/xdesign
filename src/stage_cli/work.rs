@@ -54,6 +54,16 @@ fn templates(flow: &str) -> Result<Vec<StageWork>, String> {
         ]),
         "wish-verify" => Ok(vec![stage("wish", "Record the wish and the artifacts that answer it.",
             "Record the requested outcome and its answering artifacts, then supply a permitted semantic judgment.", "wish:model"), verify]),
+        "dev-flow" => Ok(vec![
+            stage("design", "Design and freeze the goal-scoped specification.",
+                "Update the design documents, model, and goal manifest; pass syntactic, format, and 3/3 independent clean-room semantic reviews.", "dev-flow:artifacts"),
+            stage("implement", "Implement the frozen design.",
+                "Implement the approved design without modifying upstream design artifacts; verify clean worktree, build, and tests.", "dev-flow:artifacts"),
+            stage("rule_check", "Verify syntactic rules and design fidelity.",
+                "Run full syntactic checks, format preflight, and 3/3 independent semantic reviews; any explicit failure returns to design.", "dev-flow:artifacts"),
+            stage("goal_review", "Review goal achievement and obtain human release approval.",
+                "Verify full evidence chain, pass the 4/4 independent goal panel, and obtain human release sign-off; any explicit failure returns to design.", "dev-flow:artifacts"),
+        ]),
         _ => Err(format!("unsupported flow: {flow}")),
     }
 }
@@ -176,6 +186,16 @@ impl WorkDefinition {
                 } else {
                     work.frozen_paths = vec!["Cargo.toml".into()];
                 }
+            } else if selector == "dev-flow:artifacts" {
+                if let Some(inputs) = library_inputs.get(&work.stage_id) {
+                    for input in inputs {
+                        artifact_path(input)?;
+                    }
+                    let dedup: BTreeSet<String> = inputs.iter().cloned().collect();
+                    work.frozen_paths = dedup.into_iter().collect();
+                } else {
+                    work.frozen_paths = vec![];
+                }
             }
         }
         let definition = Self {
@@ -231,6 +251,7 @@ impl WorkDefinition {
                 selector if selector.starts_with("checker:") && work.frozen_paths.is_empty() => {
                     return Err("empty checker work definition".into())
                 }
+                "dev-flow:artifacts" => (),
                 _ => (),
             }
         }
@@ -332,6 +353,11 @@ pub fn collect(
     if work.expected_outputs[0] == "result:artifacts" && artifacts.is_empty() {
         diagnostics.push(
             "Supply verification evidence in result.artifacts before this stage can pass.".into(),
+        );
+    }
+    if work.expected_outputs[0] == "dev-flow:artifacts" && artifacts.is_empty() {
+        diagnostics.push(
+            "Supply stage artifacts in result.artifacts or bind checkpoint library inputs before this stage can pass.".into(),
         );
     }
     let snapshot = snapshot_digest(&artifacts);

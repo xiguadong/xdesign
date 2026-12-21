@@ -47,6 +47,16 @@ pub enum RsCheckBindingMode {
     Cli,
     Command,
     Library,
+    Omit,
+}
+
+/// Multi-syntactic stage binding for `dev-flow`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsStageCheckBinding {
+    pub stage_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_ids: Vec<String>,
 }
 
 /// The strict binding configuration accepted by `xdesign init --checks FILE`.
@@ -54,7 +64,10 @@ pub enum RsCheckBindingMode {
 #[serde(deny_unknown_fields)]
 pub struct RsCheckBindingConfig {
     pub schema_version: u32,
+    #[serde(default)]
     pub checks: Vec<RsCheckBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_checks: Vec<RsStageCheckBinding>,
 }
 
 /// A project-relative `.py` file that may stand in for a covered checkpoint's
@@ -136,6 +149,9 @@ fn apply_bindings(
             config.schema_version
         ));
     }
+    if !config.stage_checks.is_empty() {
+        return Err("stage_checks is only supported for dev-flow".into());
+    }
     let mut seen = HashSet::new();
     for binding in &config.checks {
         if !seen.insert(binding.checkpoint_id.as_str()) {
@@ -175,6 +191,12 @@ fn apply_bindings(
         }
         match binding.mode {
             RsCheckBindingMode::Default => {}
+            RsCheckBindingMode::Omit => {
+                return Err(format!(
+                    "checkpoint {}: omit mode is only supported for optional dev-flow checkpoints",
+                    binding.checkpoint_id
+                ));
+            }
             RsCheckBindingMode::Cli => {
                 return Err(format!(
                     "checkpoint {}: agent CLI check bindings are no longer supported",
@@ -280,6 +302,9 @@ fn apply_bindings(
                     gate.criteria = entry.criteria.clone();
                     gate.agent_may_judge = judges.agent;
                     gate.human_may_judge = judges.human;
+                    if let Some(policy) = &entry.review_policy {
+                        gate.review_policy = Some(policy.clone());
+                    }
                 } else {
                     if entry.kind != RsCheckpointKind::Syntactic {
                         return Err(format!(
@@ -380,6 +405,7 @@ pub fn designed_simple_flow_plan() -> RsFlowPlan {
             agent_may_judge: false,
             human_may_judge: false,
             library: None,
+            review_policy: None,
         }
     }
     fn checker(
@@ -431,10 +457,10 @@ pub fn designed_simple_flow_plan() -> RsFlowPlan {
         plan_id: "designedSimpleFlow".into(), plan_uri: String::new(), plan_sha256: String::new(),
         initial_stage_id: "requirements".into(),
         stages: vec![
-            RsStageSpec { stage_id: "requirements".into(), next_stage_ids: vec!["design".into()], exit_checkpoint_ids: vec!["simpleRequirementsAccepted".into()], completes_flow: false },
-            RsStageSpec { stage_id: "design".into(), next_stage_ids: vec!["implement".into()], exit_checkpoint_ids: vec!["simpleDesignAccepted".into()], completes_flow: false },
-            RsStageSpec { stage_id: "implement".into(), next_stage_ids: vec!["verify".into()], exit_checkpoint_ids: vec!["simpleImplementationAccepted".into()], completes_flow: false },
-            RsStageSpec { stage_id: "verify".into(), next_stage_ids: vec![], exit_checkpoint_ids: vec!["simpleRecordAccepted".into(), "verificationAccepted".into()], completes_flow: true },
+            RsStageSpec { stage_id: "requirements".into(), next_stage_ids: vec!["design".into()], exit_checkpoint_ids: vec!["simpleRequirementsAccepted".into()], completes_flow: false, on_reject_stage_id: None },
+            RsStageSpec { stage_id: "design".into(), next_stage_ids: vec!["implement".into()], exit_checkpoint_ids: vec!["simpleDesignAccepted".into()], completes_flow: false, on_reject_stage_id: None },
+            RsStageSpec { stage_id: "implement".into(), next_stage_ids: vec!["verify".into()], exit_checkpoint_ids: vec!["simpleImplementationAccepted".into()], completes_flow: false, on_reject_stage_id: None },
+            RsStageSpec { stage_id: "verify".into(), next_stage_ids: vec![], exit_checkpoint_ids: vec!["simpleRecordAccepted".into(), "verificationAccepted".into()], completes_flow: true, on_reject_stage_id: None },
         ],
         checkpoints: vec![
             gate("simpleRequirementsAccepted", "requirements", "Every requirement declared in the project model carries its rationale, and every satisfy link resolves to a requirement that is declared.", req),
@@ -444,7 +470,7 @@ pub fn designed_simple_flow_plan() -> RsFlowPlan {
             RsCheckpointSpec { checkpoint_id: "verificationAccepted".into(), stage_id: "verify".into(), kind: RsCheckKind::Semantic,
                 criteria: vec!["Verification evidence demonstrates that the implementation satisfies the requirements.".into(),
                     "The record and the evidence stand on their own: a reader can re-examine the judgment from them without re-asking.".into()],
-                checker: None, agent_may_judge: true, human_may_judge: true, library: None },
+                checker: None, agent_may_judge: true, human_may_judge: true, library: None, review_policy: None },
         ],
     }
 }
@@ -675,6 +701,7 @@ pub fn validate_designed_plan(plan: &RsFlowPlan) -> Result<(), RsPlanError> {
         normalized.checkpoints[4].criteria = blueprint.checkpoints[4].criteria.clone();
         normalized.checkpoints[4].agent_may_judge = blueprint.checkpoints[4].agent_may_judge;
         normalized.checkpoints[4].human_may_judge = blueprint.checkpoints[4].human_may_judge;
+        normalized.checkpoints[4].review_policy = None;
     }
     if normalized.stages != blueprint.stages || normalized.checkpoints != blueprint.checkpoints {
         return Err(RsPlanError::InvalidDesignedFlow);

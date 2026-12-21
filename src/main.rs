@@ -116,8 +116,10 @@ fn run_demo(args: &[String]) -> Result<(), String> {
     if !plan_uri.starts_with("cache/") || !record_uri.starts_with("cache/") {
         return Err("plan and record output must be under cache/".into());
     }
-    if !Path::new(&wish).is_file() || !wish.ends_with(".sysml") {
-        return Err("wish model must be an existing .sysml file".into());
+    if !Path::new(&wish).is_file()
+        || !(wish.ends_with(".sysml") || wish.ends_with(".json") || wish.ends_with(".md"))
+    {
+        return Err("wish model must be an existing .json, .md, or .sysml file".into());
     }
     if !Path::new(&verification_evidence).is_file() {
         return Err("verification evidence file is missing".into());
@@ -207,8 +209,10 @@ fn run_wish_verify_demo(args: &[String]) -> Result<(), String> {
     if !plan_uri.starts_with("cache/") || !record_uri.starts_with("cache/") {
         return Err("plan and record output must be under cache/".into());
     }
-    if !Path::new(&wish).is_file() || !wish.ends_with(".sysml") {
-        return Err("wish model must be an existing .sysml file".into());
+    if !Path::new(&wish).is_file()
+        || !(wish.ends_with(".sysml") || wish.ends_with(".json") || wish.ends_with(".md"))
+    {
+        return Err("wish model must be an existing .json, .md, or .sysml file".into());
     }
     if !Path::new(&verify_evidence).is_file() {
         return Err("verification evidence file is missing".into());
@@ -306,6 +310,22 @@ fn main() {
         std::process::exit(code);
     }
     if args.get(1).map(String::as_str) == Some("checkpoint") {
+        if args.get(2).map(String::as_str) == Some("sync") {
+            let (reply, code) = stage_cli::dispatch_checkpoint_sync(&args[3..]);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reply).expect("JSON checkpoint sync response")
+            );
+            std::process::exit(code);
+        }
+        if args.get(2).map(String::as_str) == Some("waive") {
+            let (reply, code) = stage_cli::dispatch_checkpoint_waive(&args[3..]);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reply).expect("JSON checkpoint waive response")
+            );
+            std::process::exit(code);
+        }
         let (reply, code) = match xdesign::auth::cli::has_remote_selector(&args[2..]) {
             Ok(Some((url, key))) => {
                 xdesign::auth::cli::dispatch_remote_checkpoint(&args[2..], &url, key.as_deref())

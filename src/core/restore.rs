@@ -117,6 +117,20 @@ fn validate_history(visit: &RsStageVisit, plan: &RsFlowPlan) -> Result<(), Strin
             if assessment.assessor != "unavailable" || !evidence.is_empty() {
                 return Err("unevaluated assessment is not an unavailable evaluation".into());
             }
+            for verdict in &assessment.judge_verdicts {
+                let permitted = match verdict.authority {
+                    RsJudgeAuthority::Agent => gate.agent_may_judge,
+                    RsJudgeAuthority::Human => gate.human_may_judge,
+                    RsJudgeAuthority::Script => false,
+                };
+                if !permitted
+                    || verdict.identity.trim().is_empty()
+                    || verdict.rationale.trim().is_empty()
+                    || &verdict.artifact_snapshot_digest != digest
+                {
+                    return Err("unevaluated assessment carries an invalid judge verdict".into());
+                }
+            }
             continue;
         }
         match gate.kind {
@@ -166,6 +180,20 @@ fn validate_history(visit: &RsStageVisit, plan: &RsFlowPlan) -> Result<(), Strin
                         "semantic assessment has invalid judge authority or evidence".into(),
                     );
                 }
+                for verdict in &assessment.judge_verdicts {
+                    let verdict_permitted = match verdict.authority {
+                        RsJudgeAuthority::Agent => gate.agent_may_judge,
+                        RsJudgeAuthority::Human => gate.human_may_judge,
+                        RsJudgeAuthority::Script => false,
+                    };
+                    if !verdict_permitted
+                        || verdict.identity.trim().is_empty()
+                        || verdict.rationale.trim().is_empty()
+                        || &verdict.artifact_snapshot_digest != digest
+                    {
+                        return Err("semantic assessment carries an invalid judge verdict".into());
+                    }
+                }
             }
         }
     }
@@ -183,7 +211,7 @@ fn validate_lifecycle(record: &StoredRun, plan: &RsFlowPlan) -> Result<(), Strin
     for visit in &record.visits {
         let snapshots = visit.artifact_snapshots();
         match (&record.artifact_snapshot_directory, visit.status()) {
-            (Some(directory), RsStageStatus::Completed) => {
+            (Some(directory), RsStageStatus::Completed | RsStageStatus::Rejected) => {
                 if snapshots.len() != visit.artifact_digests().len()
                     || visit.artifact_digests().iter().any(|a| {
                         snapshots.get(&a.uri) != Some(&format!("{directory}/{}", a.sha256))
@@ -216,48 +244,161 @@ fn validate_lifecycle(record: &StoredRun, plan: &RsFlowPlan) -> Result<(), Strin
     let terminal = plan
         .stage(current.stage_id())
         .is_some_and(|s| s.completes_flow);
-    if record.visits.len() > stage_count {
-        if record.current_visit != record.visits.len() - 1 || !terminal {
-            return Err("reopened terminal visit must be the final current visit".into());
-        }
-        for (index, visit) in record.visits[stage_count..].iter().enumerate() {
-            if visit.stage_id() != current.stage_id() || visit.visit_index() as usize != index + 1 {
-                return Err("reopened terminal visits must have contiguous identities".into());
+    let has_rollback_support = plan.stages.iter().any(|s| s.on_reject_stage_id.is_some())
+        || record
+            .visits
+            .iter()
+            .any(|v| v.status() == RsStageStatus::Rejected || v.returned_from().is_some());
+
+    if !has_rollback_support {
+        if record.visits.len() > stage_count {
+            if record.current_visit != record.visits.len() - 1 || !terminal {
+                return Err("reopened terminal visit must be the final current visit".into());
+            }
+            for (index, visit) in record.visits[stage_count..].iter().enumerate() {
+                if visit.stage_id() != current.stage_id()
+                    || visit.visit_index() as usize != index + 1
+                {
+                    return Err("reopened terminal visits must have contiguous identities".into());
+                }
             }
         }
-    }
-    let mut path = HashSet::new();
-    let mut stage = plan.initial_stage();
-    loop {
-        if !path.insert(stage.stage_id.as_str()) {
-            return Err(
-                "current visit cannot be reached without revisiting a completed stage".into(),
-            );
-        }
-        if stage.stage_id == current.stage_id() {
-            break;
-        }
-        if stage.completes_flow {
-            return Err("current visit follows an already terminal stage".into());
-        }
-        stage = plan
-            .next_stage(&stage.stage_id)
-            .ok_or_else(|| "current visit is unreachable from the initial stage".to_owned())?;
-    }
-    for (index, visit) in record.visits.iter().enumerate() {
-        validate_history(visit, plan)?;
-        if index == record.current_visit {
-            continue;
-        }
-        if path.contains(visit.stage_id()) {
-            if visit.status() != RsStageStatus::Completed || !visit.completion_authorized(plan) {
-                return Err("predecessor visit has no authorized completion".into());
+        let mut path = HashSet::new();
+        let mut stage = plan.initial_stage();
+        loop {
+            if !path.insert(stage.stage_id.as_str()) {
+                return Err(
+                    "current visit cannot be reached without revisiting a completed stage".into(),
+                );
             }
-        } else if visit.status() != RsStageStatus::Pending
-            || !visit.activities().is_empty()
-            || !visit.assessments().is_empty()
-        {
-            return Err("unvisited stage must remain pristine and pending".into());
+            if stage.stage_id == current.stage_id() {
+                break;
+            }
+            if stage.completes_flow {
+                return Err("current visit follows an already terminal stage".into());
+            }
+            stage = plan
+                .next_stage(&stage.stage_id)
+                .ok_or_else(|| "current visit is unreachable from the initial stage".to_owned())?;
+        }
+        for (index, visit) in record.visits.iter().enumerate() {
+            validate_history(visit, plan)?;
+            if index == record.current_visit {
+                continue;
+            }
+            if path.contains(visit.stage_id()) {
+                if visit.status() != RsStageStatus::Completed || !visit.completion_authorized(plan)
+                {
+                    return Err("predecessor visit has no authorized completion".into());
+                }
+            } else if visit.status() != RsStageStatus::Pending
+                || !visit.activities().is_empty()
+                || !visit.assessments().is_empty()
+            {
+                return Err("unvisited stage must remain pristine and pending".into());
+            }
+        }
+    } else {
+        // Rollback-capable / sync-capable visit validation.
+        let mut next_visit_index: std::collections::HashMap<&str, u32> =
+            std::collections::HashMap::new();
+        let mut latest_visit_pos: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut referenced_rejections: HashSet<(String, u32)> = HashSet::new();
+        for (index, visit) in record.visits.iter().enumerate() {
+            let expected_idx = next_visit_index.get(visit.stage_id()).copied().unwrap_or(0);
+            if plan.stage(visit.stage_id()).is_none() || visit.visit_index() != expected_idx {
+                return Err("visit stage or contiguous visit_index is invalid".into());
+            }
+            next_visit_index.insert(visit.stage_id(), expected_idx + 1);
+            latest_visit_pos.insert(visit.stage_id(), index);
+            if index < stage_count && visit.returned_from().is_some() {
+                return Err("initial stage visit cannot carry returned_from".into());
+            }
+            if let Some(ctx) = visit.returned_from() {
+                if plan.stage(&ctx.from_stage_id).is_none()
+                    || ctx.reasons.is_empty()
+                    || ctx.occurred_at.trim().is_empty()
+                {
+                    return Err("visit returned_from context is invalid".into());
+                }
+                referenced_rejections.insert((ctx.from_stage_id.clone(), ctx.from_visit_index));
+            }
+            validate_history(visit, plan)?;
+        }
+
+        let mut upstream = HashSet::new();
+        let mut stage = plan.initial_stage();
+        loop {
+            if stage.stage_id == current.stage_id() {
+                break;
+            }
+            if !upstream.insert(stage.stage_id.as_str()) {
+                return Err("current visit is unreachable without a cycle".into());
+            }
+            if stage.completes_flow {
+                return Err("current visit follows an already terminal stage".into());
+            }
+            stage = plan
+                .next_stage(&stage.stage_id)
+                .ok_or_else(|| "current visit is unreachable from the initial stage".to_owned())?;
+        }
+
+        for upstream_stage in &upstream {
+            if !record
+                .visits
+                .iter()
+                .any(|v| v.stage_id() == *upstream_stage && v.status() == RsStageStatus::Completed)
+            {
+                return Err("upstream stage has no completed visit".into());
+            }
+        }
+
+        if latest_visit_pos.get(current.stage_id()).copied() != Some(record.current_visit) {
+            return Err("current visit must be the latest visit of its stage".into());
+        }
+
+        for (index, visit) in record.visits.iter().enumerate() {
+            if index == record.current_visit {
+                continue;
+            }
+            match visit.status() {
+                RsStageStatus::Completed => {
+                    let is_latest =
+                        latest_visit_pos.get(visit.stage_id()).copied() == Some(index);
+                    let required = RsFlowRun::checkpoints_for_visit(plan, &record.visits, visit);
+                    if is_latest && !visit.completion_authorized_for(&required) {
+                        return Err("completed visit has no authorized completion".into());
+                    }
+                }
+                RsStageStatus::Rejected => {
+                    let has_failed = visit.assessments().iter().any(|a| {
+                        a.outcome == RsCheckpointOutcome::Failed
+                            && a.evaluated_revision == visit.artifact_revision()
+                            && a.evaluated_snapshot_digest == visit.artifact_snapshot_digest()
+                    });
+                    let has_on_reject = plan
+                        .stage(visit.stage_id())
+                        .and_then(|s| s.on_reject_stage_id.as_ref())
+                        .is_some();
+                    let referenced_by_return = referenced_rejections
+                        .contains(&(visit.stage_id().to_owned(), visit.visit_index()));
+                    if !((has_on_reject && has_failed) || referenced_by_return) {
+                        return Err("rejected visit lacks failed gate or return reference".into());
+                    }
+                }
+                RsStageStatus::Pending => {
+                    if index >= stage_count
+                        || !visit.activities().is_empty()
+                        || !visit.assessments().is_empty()
+                    {
+                        return Err("pending visit must remain initial and pristine".into());
+                    }
+                }
+                RsStageStatus::Active | RsStageStatus::Blocked => {
+                    return Err("non-current visit cannot remain active or blocked".into());
+                }
+            }
         }
     }
     match record.status {
@@ -285,7 +426,7 @@ pub fn restore_run(
     plan.validate()
         .map_err(|e| format!("invalid restoration plan: {e:?}"))?;
     if !valid_relative_path(&wish_model_uri)
-        || !wish_model_uri.ends_with(".sysml")
+        || !super::factory::has_supported_wish_extension(&wish_model_uri)
         || !Path::new(&wish_model_uri).is_file()
     {
         return Err("invalid restoration wish model URI".into());

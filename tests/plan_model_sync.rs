@@ -133,8 +133,12 @@ fn simple_flow_file_plan_covers_the_source_and_test_inventory() {
                     Some("rs" | "py")
                 ) {
                     let owned = path.to_string_lossy().into_owned();
-                    // The wish-verify slice keeps its own file plan and sync test.
-                    if owned != "tests/wish_verify.rs" && !owned.starts_with("src/wish_verify/") {
+                    // The wish-verify and dev-flow slices keep their own inventories outside the frozen SimpleFlow slice.
+                    if owned != "tests/wish_verify.rs"
+                        && !owned.starts_with("src/wish_verify/")
+                        && owned != "tests/dev_flow.rs"
+                        && !owned.starts_with("src/dev_flow/")
+                    {
                         actual.insert(owned);
                     }
                 }

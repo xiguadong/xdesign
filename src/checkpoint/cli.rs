@@ -16,15 +16,20 @@ use std::path::Path;
 pub const HELP: &str = "Usage: xdesign checkpoint list
        xdesign checkpoint show CHECKPOINT_ID
        xdesign checkpoint save --request FILE
+       xdesign checkpoint waive WISH_ID --reason TEXT [--remove-checkpoint CP]... [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE
+       xdesign checkpoint sync WISH_ID --checks FILE [--human-waiver FILE]
 
 Manage the project checkpoint library at checkpoints/library.json. list prints the
 effective built-in plus user library; show prints one full entry; save creates or
-updates a user entry (version + 1, previous snapshot kept in history). Built-in
-checkpoint ids are read-only. The save request is strict JSON with the entry fields
-(checkpoint_id, title, description, kind, tags, rules, inputs, executor, criteria,
-judges) and an optional create_script: \"scaffold\" that writes a deterministic
-checker script under checkpoints/scripts/. Exit codes: 0 success, 2 invalid
-request or definition, 1 internal failure. All output is one JSON object on stdout.";
+updates a user entry (version + 1, previous snapshot kept in history); sync
+monotonically tightens an active persistent run with updated rules from --checks
+FILE (removals or relaxations require a valid Ed25519 human-signed waiver file).
+Built-in checkpoint ids are read-only. The save request is strict JSON with the
+entry fields (checkpoint_id, title, description, kind, tags, rules, inputs, executor,
+criteria, judges, optional review_policy) and an optional create_script: \"scaffold\"
+that writes a deterministic checker script under checkpoints/scripts/. Exit codes:
+0 success, 2 invalid request or definition, 1 internal failure. All output is one
+JSON object on stdout.";
 
 /// Run the checkpoint command from the current working directory.
 pub fn dispatch(args: &[String]) -> (Value, i32) {

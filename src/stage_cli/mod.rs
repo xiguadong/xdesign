@@ -13,7 +13,8 @@ use work::Collection;
 use xdesign::core::{
     hash_artifact, restore_run, valid_digest, RsActivityEntry, RsAdvanceOutcome, RsArtifactDigest,
     RsAssessmentEntry, RsCheckCommand, RsCheckKind, RsCheckerSpec, RsCheckpointOutcome, RsFlowRun,
-    RsFlowStatus, RsGateError, RsGateReport, RsJudgeAuthority, RsSuppliedJudge,
+    RsFlowStatus, RsGateError, RsGateReport, RsJudge, RsJudgeAuthority, RsJudgeVerdict,
+    RsMultiCheckpointJudge, RsSuppliedJudge,
 };
 use xdesign::simple_flow::RsProcessCheck;
 
@@ -69,11 +70,11 @@ impl std::fmt::Display for StageError {
 }
 
 pub const HELP: &str =
-    "Usage: xdesign init WISH_ID --flow simple-flow|wish-verify [--wish FILE] [--checks FILE] [--remote URL | --target NAME]
+    "Usage: xdesign init WISH_ID --flow simple-flow|wish-verify|dev-flow [--wish FILE] [--checks FILE] [--remote URL | --target NAME]
        xdesign next WISH_ID [--remote URL | --target NAME]
        xdesign check WISH_ID [--result FILE] [--operation-id ID] [--remote URL | --target NAME]
        xdesign store COMMAND [OPTIONS]
-       xdesign checkpoint list|show CHECKPOINT_ID|save --request FILE [--remote URL | --target NAME]
+       xdesign checkpoint list|show CHECKPOINT_ID|save --request FILE|waive WISH_ID --reason TEXT [--remove-checkpoint CP]... [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE|sync WISH_ID --checks FILE [--human-waiver FILE] [--remote URL | --target NAME]
        xdesign identity init|show|export|list|use [OPTIONS]
        xdesign project auth init|status [OPTIONS]
        xdesign key add|list|revoke [OPTIONS]
@@ -83,16 +84,17 @@ pub const HELP: &str =
        xdesign web [--host HOST] [--port PORT] [--open]
        xdesign --help
 
-Run from the project root. init imports mbse/wishes/WISH_ID.sysml by default.
---checks FILE binds SimpleFlow checkpoints to the default deterministic checker, a
-project command script, or a reusable checkpoint from checkpoints/library.json
-(mode library with library_id); the
-binding is frozen into the run plan. The checkpoint command lists, shows and saves
-the project checkpoint library. next returns current work without changing the stored head.
-check records outputs, evaluates the stage's gates and returns correction work,
-successor work or completion. Semantic gates require a snapshot-bound judgment in
-the optional result JSON; see docs/design/stage-cli.md for the exchange schema.
-New runs use .xdesign/ and materialize operational state in cache/. Existing
+Run from the project root. init imports checkpoints/goals/WISH_ID.json, docs/project/wishes/WISH_ID.md, or mbse/wishes/WISH_ID.sysml by default (or pass --wish FILE).
+--checks FILE binds SimpleFlow or dev-flow checkpoints to the default deterministic checker,
+a project command script, or a reusable checkpoint from checkpoints/library.json
+(mode library with library_id, or stage_checks[].library_ids[] for dev-flow multi-syntactic
+stages); the binding is frozen into the run plan. The checkpoint command lists, shows,
+saves the project checkpoint library, and monotonically syncs active runs with new rules.
+next returns current work without changing the stored head. check records outputs,
+evaluates the stage's gates and returns correction work, rollback work, successor work
+or completion. Semantic gates require a snapshot-bound judgment (or per-checkpoint
+judgments[]) in the optional result JSON; see docs/design/stage-cli.md for the exchange
+schema. New runs use .xdesign/ and materialize operational state in cache/. Existing
 cache-backed runs stay legacy. Signed multi-user writes use Ed25519 keys stored in
 ~/.xdesign/identity/ (created via 'xdesign identity init' and registered via
 'xdesign project auth init' / 'xdesign key add'). web serves the embedded operator
@@ -119,6 +121,13 @@ struct Judgment {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CheckpointJudgment {
+    checkpoint_id: String,
+    verdicts: Vec<RsJudgeVerdict>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StageResult {
     wish_id: String,
     run_id: String,
@@ -130,7 +139,10 @@ struct StageResult {
     performed_by: String,
     #[serde(default)]
     artifacts: Vec<ResultArtifact>,
+    #[serde(default)]
     judgment: Option<Judgment>,
+    #[serde(default)]
+    judgments: Vec<CheckpointJudgment>,
 }
 
 fn unjudged() -> RsSuppliedJudge {
@@ -195,7 +207,7 @@ impl RsCheckCommand for RetainedCheck {
 
 fn restore(
     stored: &Stored,
-    judge: RsSuppliedJudge,
+    judge: Box<dyn RsJudge>,
     missing_outputs: bool,
 ) -> Result<RsFlowRun, String> {
     let run = restore_run(
@@ -206,7 +218,7 @@ fn restore(
             directory: format!("{}/reports", store::directory(&stored.registry.wish_id)),
             missing_outputs,
         }),
-        Box::new(judge),
+        judge,
     )?;
     if run.run_id() != stored.registry.run_id {
         return Err("run identity differs from registration".into());
@@ -260,13 +272,18 @@ fn response(stored: &Stored, run: &RsFlowRun) -> Result<Value, String> {
         let collection = work::collect(work, run.plan(), visit, &[])?;
         let assessments = current_assessments(run);
         let mut corrections = collection.diagnostics.clone();
+        let drift = run.upstream_design_drift();
+        for d in &drift {
+            corrections.push(format!("WorkspaceDrift: {d}"));
+        }
         corrections.extend(
             run.visits()
                 .iter()
                 .filter(|v| v.status() == xdesign::core::RsStageStatus::Completed)
                 .flat_map(|v| v.artifact_diagnostics()),
         );
-        for gate in run.plan().checkpoints_of(visit.stage_id()) {
+        let stage_gates = run.active_checkpoints_for_current();
+        for gate in &stage_gates {
             match assessments
                 .iter()
                 .find(|assessment| assessment.checkpoint_id == gate.checkpoint_id)
@@ -290,19 +307,28 @@ fn response(stored: &Stored, run: &RsFlowRun) -> Result<Value, String> {
         if run.status() == RsFlowStatus::Blocked && corrections.is_empty() {
             corrections.push("Advancement was refused: inspect earlier completed artifact digests, retained evidence and persistence diagnostics.".into());
         }
+        let independent_gate = stage_gates
+            .iter()
+            .any(|g| g.kind == RsCheckKind::Semantic && g.review_policy.is_some());
+        let scope = if independent_gate {
+            "Apply exactly these frozen checkpoint criteria and review_policy quorum rules; independent review is an exit gate."
+        } else {
+            "Apply exactly these frozen checkpoint criteria; independent review does not replace script checks or advancement integrity."
+        };
         json!({ "stage_id": visit.stage_id(), "visit_index": visit.visit_index(),
             "artifact_revision": visit.artifact_revision(), "artifact_snapshot_digest": visit.artifact_snapshot_digest(),
+            "returned_from": visit.returned_from(),
             "goal": work.goal, "instructions": work.instructions, "inputs": work.inputs,
             "input_artifacts": [stored.registry.wish_model_uri],
             "expected_outputs": work.expected_outputs, "frozen_output_paths": work.frozen_paths,
-            "exit_checkpoints": run.plan().checkpoints_of(visit.stage_id()), "current_assessments": assessments,
+            "exit_checkpoints": stage_gates, "current_assessments": assessments,
             "correction_reasons": corrections, "collection_diagnostics": collection.diagnostics,
             "candidate_artifacts": collection.artifacts, "candidate_snapshot_digest": collection.snapshot,
             "review_contract": {
-                "syntactic": run.plan().checkpoints_of(visit.stage_id()).into_iter().filter(|g| g.kind == xdesign::core::RsCheckKind::Syntactic).map(compact_gate).collect::<Vec<_>>(),
-                "semantic": run.plan().checkpoints_of(visit.stage_id()).into_iter().filter(|g| g.kind == xdesign::core::RsCheckKind::Semantic).map(compact_gate).collect::<Vec<_>>(),
-                "independent_review_is_exit_gate": false,
-                "scope": "Apply exactly these frozen checkpoint criteria; independent review does not replace script checks or advancement integrity."
+                "syntactic": stage_gates.iter().copied().filter(|g| g.kind == xdesign::core::RsCheckKind::Syntactic).map(compact_gate).collect::<Vec<_>>(),
+                "semantic": stage_gates.iter().copied().filter(|g| g.kind == xdesign::core::RsCheckKind::Semantic).map(compact_gate).collect::<Vec<_>>(),
+                "independent_review_is_exit_gate": independent_gate,
+                "scope": scope
             },
             "workspace_changes": workspace_changes(run) })
     };
@@ -324,21 +350,41 @@ fn response(stored: &Stored, run: &RsFlowRun) -> Result<Value, String> {
 }
 
 fn compact_gate(gate: &xdesign::core::RsCheckpointSpec) -> Value {
-    json!({"checkpoint_id": gate.checkpoint_id, "kind": gate.kind,
+    let mut obj = json!({"checkpoint_id": gate.checkpoint_id, "kind": gate.kind,
         "criteria": gate.criteria, "agent_may_judge": gate.agent_may_judge,
         "human_may_judge": gate.human_may_judge,
         "checker": gate.checker.as_ref().map(|c| json!({"checker_id": c.checker_id,
-            "command_uri": c.command_uri, "rules": c.rules}))})
+            "command_uri": c.command_uri, "rules": c.rules}))});
+    if let Some(policy) = &gate.review_policy {
+        obj["review_policy"] = serde_json::to_value(policy).unwrap_or(Value::Null);
+    }
+    obj
 }
 
 /// Latest completed evidence per source URI, without conflating earlier versions.
 fn workspace_changes(run: &RsFlowRun) -> Vec<Value> {
+    let current_stage = run.current().stage_id();
+    let is_dev_flow = run.plan().plan_id == "designedDevFlow";
+    let upstream_stages: BTreeSet<&str> = if is_dev_flow {
+        let mut set = BTreeSet::new();
+        let mut stage = run.plan().initial_stage();
+        while stage.stage_id != current_stage {
+            set.insert(stage.stage_id.as_str());
+            if let Some(next) = run.plan().next_stage(&stage.stage_id) {
+                stage = next;
+            } else {
+                break;
+            }
+        }
+        set
+    } else {
+        BTreeSet::new()
+    };
     let mut latest = BTreeMap::new();
-    for visit in run
-        .visits()
-        .iter()
-        .filter(|v| v.status() == xdesign::core::RsStageStatus::Completed)
-    {
+    for visit in run.visits().iter().filter(|v| {
+        v.status() == xdesign::core::RsStageStatus::Completed
+            && (!is_dev_flow || upstream_stages.contains(v.stage_id()))
+    }) {
         for artifact in visit.artifact_digests() {
             if !artifact.uri.starts_with("cache/") || artifact.uri.starts_with("cache/wishes/") {
                 latest.insert(&artifact.uri, (visit.stage_id(), &artifact.sha256));
@@ -361,7 +407,7 @@ fn observe(
     // view if restoration or collection overlapped another process's commit.
     for _ in 0..3 {
         let stored = store::load(id, handle)?;
-        let run = restore(&stored, unjudged(), false)?;
+        let run = restore(&stored, Box::new(unjudged()), false)?;
         let reply = response(&stored, &run)?;
         let current = store::load(id, handle)?;
         if current.token == stored.token && current.store_revision == stored.store_revision {
@@ -433,12 +479,22 @@ fn validate_result(
         }
         artifacts.push(actual);
     }
+    if result.judgment.is_some() && !result.judgments.is_empty() {
+        return Err("result must not provide both judgment and judgments".into());
+    }
+    let gates = run.plan().checkpoints_of(visit.stage_id());
+    let semantic: Vec<_> = gates
+        .iter()
+        .copied()
+        .filter(|gate| gate.kind == RsCheckKind::Semantic)
+        .collect();
     if let Some(judgment) = &result.judgment {
-        let gates = run.plan().checkpoints_of(visit.stage_id());
-        let semantic: Vec<_> = gates
-            .into_iter()
-            .filter(|gate| gate.kind == RsCheckKind::Semantic)
-            .collect();
+        if semantic.len() > 1 {
+            return Err(
+                "stage has multiple semantic checkpoints; use judgments[] keyed by checkpoint_id"
+                    .into(),
+            );
+        }
         if semantic.is_empty()
             || judgment.authority == RsJudgeAuthority::Script
             || judgment.identity.trim().is_empty()
@@ -454,30 +510,102 @@ fn validate_result(
             );
         }
     }
+    if !result.judgments.is_empty() {
+        let mut seen_cp = BTreeSet::new();
+        for entry in &result.judgments {
+            if !seen_cp.insert(entry.checkpoint_id.as_str()) {
+                return Err(format!(
+                    "duplicate checkpoint_id in judgments[]: {}",
+                    entry.checkpoint_id
+                ));
+            }
+            let Some(gate) = semantic
+                .iter()
+                .find(|g| g.checkpoint_id == entry.checkpoint_id)
+            else {
+                return Err(format!(
+                    "judgments[] names unknown or non-semantic checkpoint: {}",
+                    entry.checkpoint_id
+                ));
+            };
+            for verdict in &entry.verdicts {
+                if verdict.authority == RsJudgeAuthority::Script
+                    || verdict.authority == RsJudgeAuthority::Agent && !gate.agent_may_judge
+                    || verdict.authority == RsJudgeAuthority::Human && !gate.human_may_judge
+                    || verdict.identity.trim().is_empty()
+                    || verdict.rationale.trim().is_empty()
+                    || !valid_digest(&verdict.artifact_snapshot_digest)
+                {
+                    return Err(format!(
+                        "verdict for checkpoint {} is incomplete or unauthorized",
+                        entry.checkpoint_id
+                    ));
+                }
+            }
+        }
+    }
     Ok(artifacts)
 }
 
-fn judge(result: Option<&StageResult>, collection: &Collection) -> Result<RsSuppliedJudge, String> {
-    let Some(judgment) = result.and_then(|result| result.judgment.as_ref()) else {
-        return Ok(unjudged());
-    };
-    if judgment.artifact_snapshot_digest != collection.snapshot {
-        return Err("stale judgment: collected artifact snapshot differs".into());
+fn build_judge(
+    result: Option<&StageResult>,
+    run: &RsFlowRun,
+    collection: &Collection,
+) -> Result<Box<dyn RsJudge>, String> {
+    if let Some(res) = result {
+        if !res.judgments.is_empty() {
+            let mut verdicts_by_checkpoint = BTreeMap::new();
+            for entry in &res.judgments {
+                let mut normalized = Vec::with_capacity(entry.verdicts.len());
+                for mut verdict in entry.verdicts.iter().cloned() {
+                    if verdict.artifact_snapshot_digest != collection.snapshot {
+                        return Err(format!(
+                            "stale judgment for {}: collected artifact snapshot differs",
+                            entry.checkpoint_id
+                        ));
+                    }
+                    if !collection.diagnostics.is_empty() {
+                        verdict.outcome = RsCheckpointOutcome::Unevaluated;
+                        verdict.rationale = collection.diagnostics.join("; ");
+                    }
+                    normalized.push(verdict);
+                }
+                verdicts_by_checkpoint.insert(entry.checkpoint_id.clone(), normalized);
+            }
+            return Ok(Box::new(RsMultiCheckpointJudge {
+                verdicts_by_checkpoint,
+                fallback_authority: None,
+            }));
+        }
+        if let Some(judgment) = &res.judgment {
+            if judgment.artifact_snapshot_digest != collection.snapshot {
+                return Err("stale judgment: collected artifact snapshot differs".into());
+            }
+            return Ok(Box::new(RsSuppliedJudge {
+                authority: judgment.authority,
+                identity: judgment.identity.clone(),
+                outcome: if collection.diagnostics.is_empty() {
+                    judgment.outcome
+                } else {
+                    RsCheckpointOutcome::Unevaluated
+                },
+                rationale: if collection.diagnostics.is_empty() {
+                    judgment.rationale.clone()
+                } else {
+                    collection.diagnostics.join("; ")
+                },
+            }));
+        }
     }
-    Ok(RsSuppliedJudge {
-        authority: judgment.authority,
-        identity: judgment.identity.clone(),
-        outcome: if collection.diagnostics.is_empty() {
-            judgment.outcome
-        } else {
-            RsCheckpointOutcome::Unevaluated
-        },
-        rationale: if collection.diagnostics.is_empty() {
-            judgment.rationale.clone()
-        } else {
-            collection.diagnostics.join("; ")
-        },
-    })
+    let has_policy_semantic = run
+        .plan()
+        .checkpoints_of(run.current().stage_id())
+        .iter()
+        .any(|g| g.kind == RsCheckKind::Semantic && g.review_policy.is_some());
+    if has_policy_semantic {
+        return Ok(Box::new(RsMultiCheckpointJudge::default()));
+    }
+    Ok(Box::new(unjudged()))
 }
 
 fn check_legacy(id: &str, result_uri: Option<&str>) -> Result<(Value, i32), StageError> {
@@ -496,10 +624,10 @@ fn check_legacy(id: &str, result_uri: Option<&str>) -> Result<(Value, i32), Stag
         initial_run.current(),
         &supplied,
     )?;
-    judge(result.as_ref(), &observed)?;
+    build_judge(result.as_ref(), &initial_run, &observed)?;
     let _lock = store::Lock::acquire(id)?;
     let stored = store::load(id, handle)?;
-    let loaded = restore(&stored, unjudged(), false)?;
+    let loaded = restore(&stored, Box::new(unjudged()), false)?;
     if loaded.status() == RsFlowStatus::Completed {
         let mut reply = response(&stored, &loaded)?;
         reply["assessed"] = Value::Null;
@@ -513,7 +641,7 @@ fn check_legacy(id: &str, result_uri: Option<&str>) -> Result<(Value, i32), Stag
         loaded.current(),
         &supplied,
     )?;
-    let judgment = judge(result.as_ref(), &collection)?;
+    let judgment = build_judge(result.as_ref(), &loaded, &collection)?;
     let mut run = restore(&stored, judgment, !collection.diagnostics.is_empty())?;
     let prior = run.current().artifact_digests();
     let updated: Vec<_> = collection
@@ -744,7 +872,7 @@ fn inspect_backend(
             return Err("legacy inspection has no revision selector".into());
         }
         let stored = store::load_legacy(id)?;
-        let run = restore(&stored, unjudged(), false)?;
+        let run = restore(&stored, Box::new(unjudged()), false)?;
         return Ok((
             json!({"backend":"legacy","registry":stored.registry,"plan":serde_json::from_slice::<Value>(&store::read_file(&stored.registry.plan_uri)?).map_err(|e|e.to_string())?,"work":serde_json::from_slice::<Value>(&store::read_file(&stored.registry.work_uri)?).map_err(|e|e.to_string())?,"run":serde_json::from_slice::<Value>(&store::read_file(&stored.registry.run_record_uri)?).map_err(|e|e.to_string())?,"completed":run.status()==RsFlowStatus::Completed}),
             0,
@@ -891,10 +1019,28 @@ fn dispatch_command(args: &[String]) -> Result<(Value, i32), StageError> {
                     .and_then(|w| fs::read_to_string(&w[1]).ok())
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                     .and_then(|v| {
-                        v.get("judgment")
+                        let legacy_human = v
+                            .get("judgment")
                             .and_then(|j| j.get("authority"))
                             .and_then(Value::as_str)
-                            .map(|a| a == "human")
+                            == Some("human");
+                        let multi_human = v
+                            .get("judgments")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter().any(|entry| {
+                                    entry
+                                        .get("verdicts")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|vs| {
+                                            vs.iter().any(|vd| {
+                                                vd.get("authority").and_then(Value::as_str)
+                                                    == Some("human")
+                                            })
+                                        })
+                                })
+                            });
+                        Some(legacy_human || multi_human)
                     })
                     .unwrap_or(false)
             } else {
@@ -949,4 +1095,337 @@ fn dispatch_command(args: &[String]) -> Result<(Value, i32), StageError> {
         Ok((reply, code))
     })
     .map_err(StageError::from)
+}
+
+/// Dispatch `xdesign checkpoint sync WISH_ID --checks FILE [--human-waiver FILE]`.
+pub fn dispatch_checkpoint_sync(args: &[String]) -> (Value, i32) {
+    let parsed = (|| -> Result<(String, String, Option<String>), String> {
+        let wish_id = args
+            .first()
+            .filter(|a| !a.starts_with("--"))
+            .ok_or_else(|| {
+                "usage: xdesign checkpoint sync WISH_ID --checks FILE [--human-waiver FILE]".to_owned()
+            })?
+            .clone();
+        store::wish_id(&wish_id)?;
+        let mut checks: Option<String> = None;
+        let mut waiver: Option<String> = None;
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--checks" => {
+                    let val = args
+                        .get(idx + 1)
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| "missing value for --checks".to_owned())?;
+                    checks = Some(val.clone());
+                    idx += 2;
+                }
+                "--human-waiver" => {
+                    let val = args
+                        .get(idx + 1)
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| "missing value for --human-waiver".to_owned())?;
+                    waiver = Some(val.clone());
+                    idx += 2;
+                }
+                other => {
+                    return Err(format!("unknown checkpoint sync option: {other}"));
+                }
+            }
+        }
+        let checks = checks.ok_or_else(|| "checkpoint sync requires --checks FILE".to_owned())?;
+        Ok((wish_id, checks, waiver))
+    })();
+    let (wish_id, checks, waiver) = match parsed {
+        Ok(vals) => vals,
+        Err(msg) => {
+            return (
+                json!({"schema_version": 1, "ok": false, "error": {"code": "invalid_request", "message": msg}}),
+                2,
+            );
+        }
+    };
+    let result = (|| -> Result<Value, StageError> {
+        let project = std::env::current_dir()
+            .and_then(fs::canonicalize)
+            .map_err(|e| e.to_string())?;
+        let explicit = std::env::var_os("XDESIGN_STORE_ROOT").map(std::path::PathBuf::from);
+        if explicit.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err("empty store root override".into());
+        }
+        let root = xdesign::storage::cli::resolve_store_root(&project, explicit.as_deref(), false)?;
+        let _root_context = persistent::RootContext::enter(root.clone());
+        xdesign::storage::cli::with_project_store(&project, &root, false, |h| {
+            let payload = serde_json::to_vec(&json!({
+                "command": "checkpoint.sync",
+                "wish_id": wish_id,
+                "checks": checks,
+                "human_waiver": waiver,
+            }))
+            .map_err(|e| e.to_string())?;
+            let pending_signer = xdesign::auth::cli::prepare_local_store_signature(
+                h,
+                "checkpoint.sync",
+                &wish_id,
+                &payload,
+                xdesign::auth::Role::Member,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut reply =
+                persistent::checkpoint_sync(&wish_id, &checks, waiver.as_deref(), h)?;
+            if let Some(signer) = pending_signer {
+                let seq = xdesign::auth::cli::commit_local_store_audit(
+                    h,
+                    &signer,
+                    "accepted",
+                    json!({
+                        "wish_id": wish_id,
+                        "new_plan_sha256": reply.get("new_plan_sha256").cloned().unwrap_or(Value::Null),
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("audit_seq".into(), json!(seq));
+                    obj.insert(
+                        "signed_by".into(),
+                        json!({
+                            "key_id": signer.key.key_id,
+                            "handle": signer.key.handle,
+                            "role": signer.key.role,
+                            "principal_kind": signer.key.principal_kind,
+                            "alg": signer.key.alg,
+                        }),
+                    );
+                }
+            }
+            Ok(reply)
+        })
+        .map_err(StageError::from)
+    })();
+    match result {
+        Ok(reply) => (reply, 0),
+        Err(error) => {
+            let msg = error.to_string();
+            let code = if msg.contains("non_monotone_sync") {
+                "non_monotone_sync"
+            } else {
+                "checkpoint_sync_failed"
+            };
+            (
+                json!({"schema_version": 1, "ok": false, "error": {"code": code, "message": msg}}),
+                2,
+            )
+        }
+    }
+}
+
+/// Dispatch `xdesign checkpoint waive WISH_ID --reason TEXT [--remove-checkpoint CP]...
+/// [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE`.
+pub fn dispatch_checkpoint_waive(args: &[String]) -> (Value, i32) {
+    let usage = "usage: xdesign checkpoint waive WISH_ID --reason TEXT [--remove-checkpoint CP]... [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE";
+    let parsed = (|| -> Result<
+        (String, String, Vec<String>, Vec<String>, Vec<String>, String),
+        String,
+    > {
+        let wish_id = args
+            .first()
+            .filter(|a| !a.starts_with("--"))
+            .ok_or_else(|| usage.to_owned())?
+            .clone();
+        store::wish_id(&wish_id)?;
+        let mut reason: Option<String> = None;
+        let mut removed_checkpoints: Vec<String> = Vec::new();
+        let mut removed_rules: Vec<String> = Vec::new();
+        let mut relaxed_policies: Vec<String> = Vec::new();
+        let mut out_path: Option<String> = None;
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--reason" => {
+                    let val = args
+                        .get(idx + 1)
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| "missing value for --reason".to_owned())?;
+                    reason = Some(val.clone());
+                    idx += 2;
+                }
+                "--remove-checkpoint" => {
+                    let val = args
+                        .get(idx + 1)
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| "missing value for --remove-checkpoint".to_owned())?;
+                    removed_checkpoints.push(val.clone());
+                    idx += 2;
+                }
+                "--remove-rule" => {
+                    let val = args
+                        .get(idx + 1)
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| "missing value for --remove-rule".to_owned())?;
+                    removed_rules.push(val.clone());
+                    idx += 2;
+                }
+                "--relax-policy" => {
+                    let val = args
+                        .get(idx + 1)
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| "missing value for --relax-policy".to_owned())?;
+                    relaxed_policies.push(val.clone());
+                    idx += 2;
+                }
+                "--out" => {
+                    let val = args
+                        .get(idx + 1)
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| "missing value for --out".to_owned())?;
+                    out_path = Some(val.clone());
+                    idx += 2;
+                }
+                other => {
+                    return Err(format!("unknown checkpoint waive option: {other}"));
+                }
+            }
+        }
+        let reason = reason
+            .filter(|r| !r.trim().is_empty())
+            .ok_or_else(|| "checkpoint waive requires a non-empty --reason TEXT".to_owned())?;
+        let out_path = out_path
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| "checkpoint waive requires --out FILE".to_owned())?;
+        if removed_checkpoints.is_empty()
+            && removed_rules.is_empty()
+            && relaxed_policies.is_empty()
+        {
+            return Err(
+                "checkpoint waive requires at least one of --remove-checkpoint, --remove-rule, or --relax-policy"
+                    .to_owned(),
+            );
+        }
+        Ok((
+            wish_id,
+            reason,
+            removed_checkpoints,
+            removed_rules,
+            relaxed_policies,
+            out_path,
+        ))
+    })();
+
+    let (wish_id, reason, removed_checkpoints, removed_rules, relaxed_policies, out_path) =
+        match parsed {
+            Ok(vals) => vals,
+            Err(msg) => {
+                return (
+                    json!({"schema_version": 1, "ok": false, "error": {"code": "invalid_request", "message": msg}}),
+                    2,
+                );
+            }
+        };
+
+    let result = (|| -> Result<Value, String> {
+        let project = std::env::current_dir()
+            .and_then(fs::canonicalize)
+            .map_err(|e| e.to_string())?;
+        let explicit = std::env::var_os("XDESIGN_STORE_ROOT").map(std::path::PathBuf::from);
+        if explicit.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err("empty store root override".into());
+        }
+        let root = xdesign::storage::cli::resolve_store_root(&project, explicit.as_deref(), false)
+            .map_err(|e| e.to_string())?;
+        let store = xdesign::storage::RsStore::open(&root).map_err(|e| e.to_string())?;
+        let id_dir = xdesign::auth::identity::default_identity_dir().map_err(|e| e.to_string())?;
+        let identity = xdesign::auth::identity::load_private_identity(&id_dir, None)
+            .map_err(|e| e.to_string())?;
+
+        let payload_value = if relaxed_policies.is_empty() {
+            json!({
+                "schema_version": 1,
+                "wish_id": wish_id,
+                "reason": reason,
+                "removed_checkpoints": removed_checkpoints,
+                "removed_rules": removed_rules,
+            })
+        } else {
+            json!({
+                "schema_version": 1,
+                "wish_id": wish_id,
+                "reason": reason,
+                "removed_checkpoints": removed_checkpoints,
+                "removed_rules": removed_rules,
+                "relaxed_policies": relaxed_policies,
+            })
+        };
+        let payload_bytes = xdesign::auth::crypto::canonical_json_bytes(&payload_value)
+            .map_err(|e| format!("cannot canonicalize waiver payload: {e}"))?;
+        let envelope = xdesign::auth::envelope::sign_envelope(
+            &identity,
+            store.store_id(),
+            "checkpoint.waiver",
+            &wish_id,
+            None,
+            &payload_bytes,
+        )
+        .map_err(|e| format!("cannot sign waiver envelope: {e}"))?;
+        let signer = xdesign::auth::store::verify_envelope(
+            &store,
+            &envelope,
+            "checkpoint.waiver",
+            &wish_id,
+            &payload_bytes,
+            xdesign::auth::Role::Member,
+            true,
+        )
+        .map_err(|e| format!("human waiver signature rejected: {e}"))?;
+        if signer.key.principal_kind != xdesign::auth::PrincipalKind::Human {
+            return Err(format!(
+                "human waiver requires a 'human' principal key, got '{}'",
+                signer.key.handle
+            ));
+        }
+
+        let mut waiver_doc = payload_value;
+        waiver_doc["envelope"] =
+            serde_json::to_value(&envelope).map_err(|e| format!("cannot encode envelope: {e}"))?;
+        let out_rel = std::path::Path::new(&out_path);
+        let dest = if out_rel.is_absolute() {
+            out_rel.to_path_buf()
+        } else {
+            project.join(out_rel)
+        };
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create waiver output directory: {e}"))?;
+        }
+        let encoded =
+            serde_json::to_vec_pretty(&waiver_doc).map_err(|e| format!("encode error: {e}"))?;
+        fs::write(&dest, &encoded)
+            .map_err(|e| format!("cannot write waiver file {}: {e}", dest.display()))?;
+
+        Ok(json!({
+            "schema_version": 1,
+            "ok": true,
+            "waiver_uri": out_path,
+            "wish_id": wish_id,
+            "reason": reason,
+            "removed_checkpoints": removed_checkpoints,
+            "removed_rules": removed_rules,
+            "relaxed_policies": relaxed_policies,
+            "signed_by": {
+                "key_id": signer.key.key_id,
+                "handle": signer.key.handle,
+                "role": signer.key.role,
+                "principal_kind": signer.key.principal_kind,
+            },
+        }))
+    })();
+
+    match result {
+        Ok(reply) => (reply, 0),
+        Err(msg) => (
+            json!({"schema_version": 1, "ok": false, "error": {"code": "checkpoint_waive_failed", "message": msg}}),
+            2,
+        ),
+    }
 }

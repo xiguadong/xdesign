@@ -1,14 +1,44 @@
 use super::{
-    gate::evaluate_checkpoint,
-    plan::{valid_relative_path, RsFlowPlan},
+    gate::evaluate_checkpoint_with_visits,
+    plan::{valid_relative_path, RsCheckpointSpec, RsFlowPlan},
     ports::{RsCheckCommand, RsJudge},
-    record::{RsActivityEntry, RsAssessmentEntry, RsStageVisit},
+    record::{RsActivityEntry, RsAssessmentEntry, RsReturnContext, RsStageVisit},
     status::{
-        RsAdvanceOutcome, RsCheckKind, RsFlowStatus, RsGateError, RsJudgeAuthority, RsStageStatus,
+        RsAdvanceOutcome, RsCheckKind, RsCheckpointOutcome, RsFlowStatus, RsGateError,
+        RsJudgeAuthority, RsStageStatus,
     },
 };
 use serde::Serialize;
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn utc_now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let time_of_day = secs.rem_euclid(86_400);
+    let hour = time_of_day / 3_600;
+    let minute = (time_of_day % 3_600) / 60;
+    let second = time_of_day % 60;
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
 
 pub struct RsFlowRun {
     pub(crate) run_id: String,
@@ -266,32 +296,151 @@ impl RsFlowRun {
         }
     }
 
+    pub fn upstream_design_drift(&self) -> Vec<String> {
+        if self.plan_id != "designedDevFlow" {
+            return vec![];
+        }
+        let stage = self.current().stage_id();
+        if !matches!(stage, "implement" | "rule_check" | "goal_review") {
+            return vec![];
+        }
+        let Some(design_visit) = self
+            .visits
+            .iter()
+            .enumerate()
+            .filter(|(idx, v)| {
+                *idx != self.current_visit
+                    && v.stage_id() == "design"
+                    && v.status() == RsStageStatus::Completed
+            })
+            .max_by_key(|(_, v)| v.visit_index())
+            .map(|(_, v)| v)
+        else {
+            return vec!["no completed upstream design visit found".into()];
+        };
+        let mut drift = Vec::new();
+        for artifact in design_visit.artifact_digests() {
+            match super::record::hash_artifact(&artifact.uri) {
+                Ok(actual) if actual.sha256 == artifact.sha256 => {}
+                Ok(actual) => drift.push(format!(
+                    "{} changed since design[{}] approval (expected {}, found {})",
+                    artifact.uri,
+                    design_visit.visit_index(),
+                    artifact.sha256,
+                    actual.sha256
+                )),
+                Err(err) => drift.push(format!(
+                    "{} missing or unreadable since design[{}] approval ({err})",
+                    artifact.uri,
+                    design_visit.visit_index()
+                )),
+            }
+        }
+        drift
+    }
+
+    /// Returns true when a rolled-back `design` re-entry visit only needs
+    /// syntactic checks because an earlier `design` visit already passed full
+    /// review in this `designedDevFlow` run.
+    pub(crate) fn is_syntactic_only_design_reentry(
+        plan: &RsFlowPlan,
+        visits: &[RsStageVisit],
+        visit: &RsStageVisit,
+    ) -> bool {
+        plan.plan_id == "designedDevFlow"
+            && visit.stage_id() == "design"
+            && visit.returned_from().is_some()
+            && visits.iter().any(|v| {
+                v.stage_id() == "design"
+                    && v.visit_index() < visit.visit_index()
+                    && v.status() == RsStageStatus::Completed
+            })
+    }
+
+    pub(crate) fn checkpoints_for_visit<'a>(
+        plan: &'a RsFlowPlan,
+        visits: &[RsStageVisit],
+        visit: &RsStageVisit,
+    ) -> Vec<&'a RsCheckpointSpec> {
+        let all = plan.checkpoints_of(visit.stage_id());
+        if Self::is_syntactic_only_design_reentry(plan, visits, visit) {
+            all.into_iter()
+                .filter(|g| g.kind == RsCheckKind::Syntactic)
+                .collect()
+        } else {
+            all
+        }
+    }
+
+    pub fn is_design_reentry_syntactic_only(&self) -> bool {
+        Self::is_syntactic_only_design_reentry(&self.plan, &self.visits, self.current())
+    }
+
+    pub fn active_checkpoints_for_current(&self) -> Vec<&RsCheckpointSpec> {
+        Self::checkpoints_for_visit(&self.plan, &self.visits, self.current())
+    }
+
     pub fn evaluate_gates(&mut self) -> Vec<RsAssessmentEntry> {
         if self.status == RsFlowStatus::Completed {
             return vec![];
         }
         let gates: Vec<_> = self
-            .plan
-            .checkpoints_of(self.current().stage_id())
+            .active_checkpoints_for_current()
             .into_iter()
             .cloned()
             .collect();
+        let drift = self.upstream_design_drift();
+        if !drift.is_empty() {
+            let visit = self.current().clone();
+            let reason = format!("WorkspaceDrift: {}", drift.join("; "));
+            let mut out = Vec::new();
+            for spec in gates {
+                let authority = if spec.kind == RsCheckKind::Syntactic {
+                    RsJudgeAuthority::Script
+                } else if spec.human_may_judge && !spec.agent_may_judge {
+                    RsJudgeAuthority::Human
+                } else {
+                    self.judgment.authority()
+                };
+                let entry = RsAssessmentEntry {
+                    checkpoint_id: spec.checkpoint_id.clone(),
+                    evaluated_revision: visit.artifact_revision(),
+                    evaluated_snapshot_digest: visit.artifact_snapshot_digest().to_owned(),
+                    outcome: RsCheckpointOutcome::Unevaluated,
+                    judged_by: authority,
+                    assessor: "unavailable".into(),
+                    rationale: reason.clone(),
+                    evidence_uris: vec![],
+                    judge_verdicts: vec![],
+                };
+                self.visits[self.current_visit].append_assessment(entry.clone());
+                out.push(entry);
+            }
+            self.status = RsFlowStatus::Blocked;
+            self.visits[self.current_visit].status = RsStageStatus::Blocked;
+            let _ = self.persist();
+            return out;
+        }
         let mut out = vec![];
         for spec in gates {
             // Refresh the snapshot after each gate so the semantic judge can cite the
             // record check report appended earlier in this same verify-stage loop.
             let visit = self.current().clone();
+            let all_visits = self.visits.clone();
             let authority = if spec.kind == RsCheckKind::Syntactic {
                 RsJudgeAuthority::Script
+            } else if spec.human_may_judge && !spec.agent_may_judge {
+                RsJudgeAuthority::Human
             } else {
                 self.judgment.authority()
             };
             let result = if self.plan.validate().is_err() || !self.persist() {
                 Err(RsGateError::CommandFailed)
             } else {
-                evaluate_checkpoint(
+                evaluate_checkpoint_with_visits(
                     &spec,
                     &visit,
+                    &all_visits,
                     &self.plan_id,
                     &self.plan_uri,
                     &self.plan_sha256,
@@ -325,7 +474,8 @@ impl RsFlowRun {
                 out.push(error);
             }
         }
-        let authorized = self.current().completion_authorized(&self.plan);
+        let active = self.active_checkpoints_for_current();
+        let authorized = self.current().completion_authorized_for(&active);
         self.status = if authorized {
             RsFlowStatus::Active
         } else {
@@ -362,9 +512,36 @@ impl RsFlowRun {
     }
 
     fn visited_artifacts_match(&self) -> bool {
+        let mut latest_by_stage: HashMap<&str, usize> = HashMap::new();
+        for (idx, visit) in self.visits.iter().enumerate() {
+            if matches!(
+                visit.status(),
+                RsStageStatus::Completed | RsStageStatus::Active | RsStageStatus::Blocked | RsStageStatus::Rejected
+            ) {
+                latest_by_stage.insert(visit.stage_id(), idx);
+            }
+        }
+        let has_rollback = self
+            .visits
+            .iter()
+            .any(|v| v.status() == RsStageStatus::Rejected || v.returned_from().is_some());
         self.visits.iter().enumerate().all(|(index, visit)| {
-            (index != self.current_visit && visit.status() != RsStageStatus::Completed)
-                || visit.verify_artifacts()
+            if index == self.current_visit {
+                return visit.verify_artifacts();
+            }
+            if visit.status() != RsStageStatus::Completed {
+                return true;
+            }
+            // In workspace-bound runs (no snapshot retention), a superseded
+            // completed visit's live files are expected to have changed once a
+            // rollback re-entered that stage.
+            if has_rollback
+                && visit.artifact_snapshots().is_empty()
+                && latest_by_stage.get(visit.stage_id()).copied() != Some(index)
+            {
+                return true;
+            }
+            visit.verify_artifacts()
         })
     }
 
@@ -378,9 +555,10 @@ impl RsFlowRun {
 
     pub fn advance(&mut self) -> RsAdvanceOutcome {
         if self.status == RsFlowStatus::Completed {
+            let active = self.active_checkpoints_for_current();
             if self.plan.validate().is_err()
                 || !self.visited_artifacts_match()
-                || !self.current().completion_authorized(&self.plan)
+                || !self.current().completion_authorized_for(&active)
                 || !self.passed_evidence_retained()
             {
                 return self.remain_blocked();
@@ -390,55 +568,234 @@ impl RsFlowRun {
         if self.persistence_error && !self.persist() {
             return self.remain_blocked();
         }
-        if self.plan.validate().is_err()
-            || !self.visited_artifacts_match()
-            || !self.current().completion_authorized(&self.plan)
-            || !self.passed_evidence_retained()
-        {
+        if !self.upstream_design_drift().is_empty() {
             return self.remain_blocked();
         }
-        let old_visits = self.visits.clone();
-        let old_index = self.current_visit;
-        let old_status = self.status;
-        if let Err(error) = self.retain_current_artifacts() {
-            let outcome = self.remain_blocked();
-            self.last_error = Some(error);
-            return outcome;
-        }
-        let stage = self.current().stage_id().to_owned();
-        if self.plan.stage(&stage).is_some_and(|s| s.completes_flow) {
-            self.status = RsFlowStatus::Completed;
+        let active = self.active_checkpoints_for_current();
+        let plan_valid = self.plan.validate().is_ok();
+        let artifacts_match = self.visited_artifacts_match();
+        let authorized = self.current().completion_authorized_for(&active);
+        let evidence_ok = self.passed_evidence_retained();
+        if plan_valid && artifacts_match && authorized && evidence_ok {
+            let old_visits = self.visits.clone();
+            let old_index = self.current_visit;
+            let old_status = self.status;
+            if let Err(error) = self.retain_current_artifacts() {
+                let outcome = self.remain_blocked();
+                self.last_error = Some(error);
+                return outcome;
+            }
+            let stage = self.current().stage_id().to_owned();
+            if self.plan.stage(&stage).is_some_and(|s| s.completes_flow) {
+                self.status = RsFlowStatus::Completed;
+                self.visits[self.current_visit].status = RsStageStatus::Completed;
+                if self.persist() {
+                    return RsAdvanceOutcome::CompleteRun;
+                }
+                self.visits = old_visits;
+                self.current_visit = old_index;
+                self.status = old_status;
+                return self.remain_blocked();
+            }
+            let Some(next_stage) = self.plan.next_stage(&stage).map(|s| s.stage_id.clone()) else {
+                return self.remain_blocked();
+            };
+            let target_index = if let Some(index) = self
+                .visits
+                .iter()
+                .position(|v| v.stage_id() == next_stage && v.status() == RsStageStatus::Pending)
+            {
+                index
+            } else {
+                let next_visit_index = self
+                    .visits
+                    .iter()
+                    .filter(|v| v.stage_id() == next_stage)
+                    .map(|v| v.visit_index())
+                    .max()
+                    .map_or(0, |m| m + 1);
+                self.visits
+                    .push(RsStageVisit::pending(next_stage, next_visit_index));
+                self.visits.len() - 1
+            };
             self.visits[self.current_visit].status = RsStageStatus::Completed;
+            self.current_visit = target_index;
+            self.visits[target_index].status = RsStageStatus::Active;
+            self.status = RsFlowStatus::Active;
             if self.persist() {
-                return RsAdvanceOutcome::CompleteRun;
+                return RsAdvanceOutcome::EnterNextStage;
             }
             self.visits = old_visits;
             self.current_visit = old_index;
             self.status = old_status;
             return self.remain_blocked();
         }
-        let Some(next_stage) = self.plan.next_stage(&stage).map(|s| s.stage_id.clone()) else {
-            return self.remain_blocked();
-        };
-        let Some(index) = self
-            .visits
-            .iter()
-            .position(|v| v.stage_id() == next_stage && v.status() == RsStageStatus::Pending)
-        else {
-            return self.remain_blocked();
-        };
-        self.visits[self.current_visit].status = RsStageStatus::Completed;
-        self.current_visit = index;
-        self.visits[index].status = RsStageStatus::Active;
-        self.status = RsFlowStatus::Active;
-        if self.persist() {
-            RsAdvanceOutcome::EnterNextStage
-        } else {
-            self.visits = old_visits;
-            self.current_visit = old_index;
-            self.status = old_status;
-            self.remain_blocked()
+
+        // Automatic rollback only when at least one required checkpoint is
+        // explicitly Failed at the current revision/snapshot AND the stage
+        // declares `on_reject_stage_id`. Never roll back on Unevaluated alone.
+        if plan_valid && artifacts_match {
+            let stage = self.current().stage_id().to_owned();
+            if let Some(default_target) = self
+                .plan
+                .stage(&stage)
+                .and_then(|s| s.on_reject_stage_id.clone())
+            {
+                let required = self.plan.checkpoints_of(&stage);
+                let visit = self.current();
+                let mut latest: HashMap<&str, &RsAssessmentEntry> = HashMap::new();
+                for a in visit.assessments() {
+                    latest.insert(a.checkpoint_id.as_str(), a);
+                }
+                let mut failed_ids = Vec::new();
+                let mut reasons = Vec::new();
+                let mut suggested_targets: Vec<String> = Vec::new();
+                for gate in required {
+                    if let Some(entry) = latest.get(gate.checkpoint_id.as_str()) {
+                        if entry.evaluated_revision == visit.artifact_revision()
+                            && entry.evaluated_snapshot_digest == visit.artifact_snapshot_digest()
+                            && entry.outcome == RsCheckpointOutcome::Failed
+                        {
+                            failed_ids.push(gate.checkpoint_id.clone());
+                            reasons.push(format!("{}: {}", gate.checkpoint_id, entry.rationale));
+                            let arbiter_failed: Vec<&str> = entry
+                                .judge_verdicts
+                                .iter()
+                                .filter(|jv| jv.arbiter && jv.outcome == RsCheckpointOutcome::Failed)
+                                .filter_map(|jv| jv.suggested_return_stage.as_deref())
+                                .collect();
+                            if !arbiter_failed.is_empty() {
+                                for s in arbiter_failed {
+                                    suggested_targets.push(s.to_owned());
+                                }
+                            } else {
+                                for jv in &entry.judge_verdicts {
+                                    if jv.outcome == RsCheckpointOutcome::Failed {
+                                        if let Some(suggested) = jv.suggested_return_stage.as_deref() {
+                                            suggested_targets.push(suggested.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !failed_ids.is_empty() {
+                    let current_stage_pos = self
+                        .plan
+                        .stages
+                        .iter()
+                        .position(|s| s.stage_id == stage)
+                        .unwrap_or(0);
+                    let valid_suggested_positions: Vec<(usize, String)> = suggested_targets
+                        .into_iter()
+                        .filter_map(|t| {
+                            self.plan
+                                .stages
+                                .iter()
+                                .position(|s| s.stage_id == t)
+                                .filter(|&pos| pos < current_stage_pos)
+                                .map(|pos| (pos, t))
+                        })
+                        .collect();
+                    // Route to the earliest strictly-upstream stage requested by
+                    // failed verdicts (so `design` wins if any blocker requires
+                    // design changes, while pure implementation blockers return
+                    // directly to `implement`). Fall back to `default_target`.
+                    let target_stage = valid_suggested_positions
+                        .into_iter()
+                        .min_by_key(|(pos, _)| *pos)
+                        .map(|(_, id)| id)
+                        .unwrap_or(default_target);
+                    let old_visits = self.visits.clone();
+                    let old_index = self.current_visit;
+                    let old_status = self.status;
+                    if let Err(error) = self.retain_current_artifacts() {
+                        let outcome = self.remain_blocked();
+                        self.last_error = Some(error);
+                        return outcome;
+                    }
+                    let from_visit_index = self.visits[old_index].visit_index();
+                    self.visits[old_index].status = RsStageStatus::Rejected;
+                    let next_visit_index = self
+                        .visits
+                        .iter()
+                        .filter(|v| v.stage_id() == target_stage)
+                        .map(|v| v.visit_index())
+                        .max()
+                        .map_or(0, |m| m + 1);
+                    let context = RsReturnContext {
+                        from_stage_id: stage,
+                        from_visit_index,
+                        failed_checkpoint_ids: failed_ids,
+                        reasons,
+                        occurred_at: utc_now_rfc3339(),
+                    };
+                    self.visits
+                        .push(RsStageVisit::returned(target_stage, next_visit_index, context));
+                    self.current_visit = self.visits.len() - 1;
+                    self.status = RsFlowStatus::Active;
+                    if self.persist() {
+                        return RsAdvanceOutcome::ReturnToStage;
+                    }
+                    self.visits = old_visits;
+                    self.current_visit = old_index;
+                    self.status = old_status;
+                    return self.remain_blocked();
+                }
+            }
         }
+
+        self.remain_blocked()
+    }
+
+    /// Update the active run's frozen plan during a validated `checkpoint sync`.
+    /// When `return_to` is provided, marks the current visit `Rejected` and
+    /// appends a new `Active` visit on the upstream stage whose rules grew.
+    pub fn sync_plan(
+        &mut self,
+        new_plan: RsFlowPlan,
+        return_to: Option<(String, Vec<String>, Vec<String>)>,
+    ) -> Result<bool, String> {
+        if self.status == RsFlowStatus::Completed {
+            return Err("cannot sync checkpoints on a completed run".into());
+        }
+        if new_plan.plan_id != self.plan_id || new_plan.plan_uri != self.plan_uri {
+            return Err("synced plan does not match run plan_id or plan_uri".into());
+        }
+        let mut returned = false;
+        if let Some((target_stage, checkpoint_ids, reasons)) = return_to {
+            if new_plan.stage(&target_stage).is_none() {
+                return Err(format!("unknown sync return stage: {target_stage}"));
+            }
+            self.retain_current_artifacts()?;
+            let from_stage_id = self.current().stage_id().to_owned();
+            let from_visit_index = self.current().visit_index();
+            self.visits[self.current_visit].status = RsStageStatus::Rejected;
+            let next_visit_index = self
+                .visits
+                .iter()
+                .filter(|v| v.stage_id() == target_stage)
+                .map(|v| v.visit_index())
+                .max()
+                .map_or(0, |m| m + 1);
+            let context = RsReturnContext {
+                from_stage_id,
+                from_visit_index,
+                failed_checkpoint_ids: checkpoint_ids,
+                reasons,
+                occurred_at: utc_now_rfc3339(),
+            };
+            self.visits
+                .push(RsStageVisit::returned(target_stage, next_visit_index, context));
+            self.current_visit = self.visits.len() - 1;
+            self.status = RsFlowStatus::Active;
+            returned = true;
+        }
+        self.plan_sha256 = new_plan.plan_sha256.clone();
+        self.plan = new_plan;
+        self.write_record()?;
+        Ok(returned)
     }
 
     pub fn reopen_stage(&mut self, stage_id: &str) -> bool {

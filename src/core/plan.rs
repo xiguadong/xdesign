@@ -9,6 +9,46 @@ pub struct RsStageSpec {
     pub next_stage_ids: Vec<String>,
     pub exit_checkpoint_ids: Vec<String>,
     pub completes_flow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_reject_stage_id: Option<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Quorum and independence rules for a semantic checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsReviewPolicy {
+    pub min_judges: u32,
+    pub required_approvals: u32,
+    pub require_distinct_judges: bool,
+    pub require_independent_judge: bool,
+    pub require_per_criterion_verdicts: bool,
+    pub enforce_goal_scope: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_lane_scaling: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_arbiter_tiebreak: bool,
+}
+
+pub fn valid_route_lane(s: &str) -> bool {
+    matches!(
+        s,
+        "lane_0_syntactic_only"
+            | "lane_1_light_semantic"
+            | "lane_2_boundary_semantic"
+            | "lane_3_release_gate"
+    )
+}
+
+impl RsReviewPolicy {
+    pub fn valid(&self) -> bool {
+        self.min_judges >= 1
+            && self.required_approvals >= 1
+            && self.required_approvals <= self.min_judges
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +138,8 @@ pub struct RsCheckpointSpec {
     /// criteria are the durable definition; this id only names the origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_policy: Option<RsReviewPolicy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,8 +211,8 @@ impl RsFlowPlan {
         }
     }
 
-    /// Freeze the plan bytes once and store their hash outside the hashed file.
-    pub fn freeze(&mut self, uri: impl Into<String>) -> Result<(), RsPlanError> {
+    /// Serialize and validate frozen plan bytes without writing to disk.
+    pub fn freeze_bytes(&mut self, uri: impl Into<String>) -> Result<Vec<u8>, RsPlanError> {
         let uri = uri.into();
         if self.checkpoints.iter().any(|gate| {
             gate.checker
@@ -185,12 +227,19 @@ impl RsFlowPlan {
         }
         let bytes =
             serde_json::to_vec_pretty(&self.frozen()).map_err(|_| RsPlanError::InvalidPlanFile)?;
-        if let Some(parent) = Path::new(&uri).parent() {
-            fs::create_dir_all(parent).map_err(|_| RsPlanError::InvalidPlanFile)?;
-        }
-        fs::write(&uri, &bytes).map_err(|_| RsPlanError::InvalidPlanFile)?;
         self.plan_uri = uri;
         self.plan_sha256 = sha256_bytes(&bytes);
+        self.validate_bytes(Some(&bytes))?;
+        Ok(bytes)
+    }
+
+    /// Freeze the plan bytes once and store their hash outside the hashed file.
+    pub fn freeze(&mut self, uri: impl Into<String>) -> Result<(), RsPlanError> {
+        let bytes = self.freeze_bytes(uri)?;
+        if let Some(parent) = Path::new(&self.plan_uri).parent() {
+            fs::create_dir_all(parent).map_err(|_| RsPlanError::InvalidPlanFile)?;
+        }
+        fs::write(&self.plan_uri, &bytes).map_err(|_| RsPlanError::InvalidPlanFile)?;
         self.validate()
     }
 
@@ -253,6 +302,14 @@ impl RsFlowPlan {
             {
                 return Err(RsPlanError::UnknownStageReference);
             }
+            if let Some(target) = stage.on_reject_stage_id.as_deref() {
+                if !stage_ids.contains(target) {
+                    return Err(RsPlanError::UnknownStageReference);
+                }
+                if target == stage.stage_id {
+                    return Err(RsPlanError::InvalidDesignedFlow);
+                }
+            }
         }
         let mut gate_ids = HashSet::new();
         let mut checker_ids = HashSet::new();
@@ -282,6 +339,11 @@ impl RsFlowPlan {
             if gate.kind == RsCheckKind::Semantic && !(gate.agent_may_judge || gate.human_may_judge)
             {
                 return Err(RsPlanError::NoPermittedJudge);
+            }
+            if let Some(policy) = gate.review_policy.as_ref() {
+                if gate.kind != RsCheckKind::Semantic || !policy.valid() {
+                    return Err(RsPlanError::InvalidDesignedFlow);
+                }
             }
             if let Some(checker) = &gate.checker {
                 if gate.agent_may_judge

@@ -884,7 +884,7 @@ pub fn dispatch_remote_stage(
                 })?),
                 None => None,
             };
-            let checks = match opt_value(args, "--checks")? {
+            let (checks, stage_checks) = match opt_value(args, "--checks")? {
                 Some(path) => {
                     let raw = std::fs::read_to_string(&path).map_err(|e| {
                         AuthError::io_error(format!("cannot read checks file {path}: {e}"))
@@ -892,9 +892,12 @@ pub fn dispatch_remote_stage(
                     let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
                         AuthError::invalid_input(format!("invalid checks JSON {path}: {e}"))
                     })?;
-                    parsed.get("checks").cloned()
+                    (
+                        parsed.get("checks").cloned(),
+                        parsed.get("stage_checks").cloned(),
+                    )
                 }
-                None => None,
+                None => (None, None),
             };
             let mut body = json!({
                 "wish_id": wish_id,
@@ -909,6 +912,9 @@ pub fn dispatch_remote_stage(
             }
             if let Some(c) = checks {
                 body["checks"] = c;
+            }
+            if let Some(sc) = stage_checks {
+                body["stage_checks"] = sc;
             }
             let data = post_signed_json(
                 base_url,

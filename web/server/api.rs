@@ -7,6 +7,7 @@
 //! opens the store for writing itself.
 
 use crate::core::{hash_artifact, RsCheckpointSpec, RsFlowPlan};
+use crate::dev_flow::designed_dev_flow_plan;
 use crate::simple_flow::designed_simple_flow_plan;
 use crate::storage::{RsItemRevision, RsMaterial, RsStore, RsStoreError, RsWishStatus};
 use crate::wish_verify::wish_verify_flow_plan;
@@ -533,9 +534,41 @@ const WISH_VERIFY_STAGES: &[StageDisplay] = &[
     },
 ];
 
+const DEV_FLOW_STAGES: &[StageDisplay] = &[
+    StageDisplay {
+        stage_id: "design",
+        title: "Design",
+        goal: "Design and freeze the goal-scoped specification.",
+        instructions: "Update the design documents, model, and goal manifest; pass syntactic, format, and 3/3 independent clean-room semantic reviews.",
+        expected_outputs: &["dev-flow:artifacts"],
+    },
+    StageDisplay {
+        stage_id: "implement",
+        title: "Implementation",
+        goal: "Implement the frozen design.",
+        instructions: "Implement the approved design without modifying upstream design artifacts; verify clean worktree, build, and tests.",
+        expected_outputs: &["dev-flow:artifacts"],
+    },
+    StageDisplay {
+        stage_id: "rule_check",
+        title: "Rule Check",
+        goal: "Verify syntactic rules and design fidelity.",
+        instructions: "Run full syntactic checks, format preflight, and 3/3 independent semantic reviews; any explicit failure returns to design.",
+        expected_outputs: &["dev-flow:artifacts"],
+    },
+    StageDisplay {
+        stage_id: "goal_review",
+        title: "Goal Review",
+        goal: "Review goal achievement and obtain human release approval.",
+        instructions: "Verify full evidence chain, pass the 4/4 independent goal panel, and obtain human release sign-off; any explicit failure returns to design.",
+        expected_outputs: &["dev-flow:artifacts"],
+    },
+];
+
 fn flows(_state: &AppState) -> Response {
     let simple_flow = designed_simple_flow_plan();
     let wish_verify_flow = wish_verify_flow_plan();
+    let dev_flow = designed_dev_flow_plan();
     http::json_ok(json!({
         "flows": [
             flow_json(
@@ -553,6 +586,14 @@ fn flows(_state: &AppState) -> Response {
                 false,
                 &wish_verify_flow,
                 WISH_VERIFY_STAGES,
+            ),
+            flow_json(
+                "dev-flow",
+                "DevFlow",
+                "Four gated stages with independent panels and automatic rollback: design, implement, rule_check, goal_review.",
+                true,
+                &dev_flow,
+                DEV_FLOW_STAGES,
             ),
         ],
     }))
@@ -608,7 +649,7 @@ fn checkpoint_catalog_json(checkpoint: &RsCheckpointSpec) -> Value {
             "modes": ["default", "library"],
         })
     });
-    json!({
+    let mut value = json!({
         "checkpoint_id": checkpoint.checkpoint_id,
         "stage_id": checkpoint.stage_id,
         "kind": check_kind_str(checkpoint.kind),
@@ -617,7 +658,11 @@ fn checkpoint_catalog_json(checkpoint: &RsCheckpointSpec) -> Value {
         "agent_may_judge": checkpoint.agent_may_judge,
         "human_may_judge": checkpoint.human_may_judge,
         "checker": checker.unwrap_or(Value::Null),
-    })
+    });
+    if let Some(policy) = &checkpoint.review_policy {
+        value["review_policy"] = serde_json::to_value(policy).unwrap_or(Value::Null);
+    }
+    value
 }
 
 fn checkpoint_title_from_spec(checkpoint: &RsCheckpointSpec) -> String {
@@ -720,7 +765,10 @@ fn wishes(state: &AppState) -> ApiResult {
             let Some(registry) = read_registry_file(&directory.join("registry.json")) else {
                 continue;
             };
-            if !matches!(registry.flow_id.as_str(), "simple-flow" | "wish-verify") {
+            if !matches!(
+                registry.flow_id.as_str(),
+                "simple-flow" | "wish-verify" | "dev-flow"
+            ) {
                 continue;
             }
             let run = fs::read_to_string(directory.join("run.json"))
@@ -1173,12 +1221,16 @@ fn plan_projection(plan_bytes: &[u8], plan_sha256: &str) -> Result<Value, ApiErr
             stages
                 .iter()
                 .map(|stage| {
-                    json!({
+                    let mut obj = json!({
                         "stage_id": stage.get("stage_id").cloned().unwrap_or(Value::Null),
                         "next_stage_ids": stage.get("next_stage_ids").cloned().unwrap_or_else(|| json!([])),
                         "exit_checkpoint_ids": stage.get("exit_checkpoint_ids").cloned().unwrap_or_else(|| json!([])),
                         "completes_flow": stage.get("completes_flow").cloned().unwrap_or(Value::Bool(false)),
-                    })
+                    });
+                    if let Some(target) = stage.get("on_reject_stage_id").filter(|v| !v.is_null()) {
+                        obj["on_reject_stage_id"] = target.clone();
+                    }
+                    obj
                 })
                 .collect()
         })
@@ -1256,6 +1308,9 @@ fn checkpoint_detail_json(checkpoint: &Value) -> Value {
     if let Some(library_binding) = library_binding {
         projected["binding"] = library_binding;
     }
+    if let Some(policy) = checkpoint.get("review_policy").filter(|v| !v.is_null()) {
+        projected["review_policy"] = policy.clone();
+    }
     projected
 }
 
@@ -1317,6 +1372,40 @@ fn derive_events(plan: &Value, run: &Value, flow_id: &str) -> Vec<Value> {
     for visit in visits {
         let stage_id = visit.get("stage_id").cloned().unwrap_or(Value::Null);
         let visit_index = visit.get("visit_index").cloned().unwrap_or(Value::Null);
+        if let Some(returned_from) = visit.get("returned_from").filter(|v| !v.is_null()) {
+            let from_stage = returned_from
+                .get("from_stage_id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let from_visit = returned_from
+                .get("from_visit_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let reason_text = returned_from
+                .get("reasons")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.is_empty())
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+            events.push(json!({
+                "kind": "returned",
+                "stage_id": stage_id,
+                "visit_index": visit_index,
+                "title": format!("Returned from {from_stage}[{from_visit}]"),
+                "detail": reason_text,
+                "at": returned_from.get("occurred_at").cloned().unwrap_or(Value::Null),
+                "actor": "xdesign",
+                "outcome": Value::Null,
+                "evidence_uris": [],
+                "returned_from": returned_from,
+            }));
+        }
         for activity in visit
             .get("activities")
             .and_then(Value::as_array)
@@ -1361,7 +1450,7 @@ fn derive_events(plan: &Value, run: &Value, flow_id: &str) -> Vec<Value> {
                 .filter(|rationale| !rationale.is_empty())
                 .map(|rationale| Value::String(rationale.to_owned()))
                 .unwrap_or(Value::Null);
-            events.push(json!({
+            let mut event = json!({
                 "kind": "assessment",
                 "stage_id": stage_id,
                 "visit_index": visit_index,
@@ -1371,6 +1460,38 @@ fn derive_events(plan: &Value, run: &Value, flow_id: &str) -> Vec<Value> {
                 "actor": assessment.get("assessor").cloned().unwrap_or(Value::Null),
                 "outcome": assessment.get("outcome").cloned().unwrap_or(Value::Null),
                 "evidence_uris": assessment.get("evidence_uris").cloned().unwrap_or_else(|| json!([])),
+            });
+            if let Some(verdicts) = assessment
+                .get("judge_verdicts")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+            {
+                event["judge_verdicts"] = Value::Array(verdicts.clone());
+            }
+            events.push(event);
+        }
+        if visit.get("status").and_then(Value::as_str) == Some("rejected") {
+            let stage = stage_id.as_str().unwrap_or_default();
+            let target = plan
+                .get("stages")
+                .and_then(Value::as_array)
+                .and_then(|stages| {
+                    stages.iter().find(|s| {
+                        s.get("stage_id").and_then(Value::as_str) == Some(stage)
+                    })
+                })
+                .and_then(|s| s.get("on_reject_stage_id").and_then(Value::as_str))
+                .unwrap_or("upstream");
+            events.push(json!({
+                "kind": "return_to_stage",
+                "stage_id": stage_id,
+                "visit_index": visit_index,
+                "title": format!("Rejected; returning to {target}"),
+                "detail": Value::Null,
+                "at": Value::Null,
+                "actor": "xdesign",
+                "outcome": "failed",
+                "evidence_uris": [],
             }));
         }
         if visit.get("status").and_then(Value::as_str) == Some("completed") {
@@ -1528,9 +1649,36 @@ fn check(state: &AppState, wish_id: &str, request: &Request) -> ApiResult {
             Some(parsed)
         }
     };
+    let judgments = match object.get("judgments") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let arr = value.as_array().ok_or_else(|| {
+                ApiError::bad_request("invalid_judgment", "judgments must be an array.")
+            })?;
+            Some(arr.clone())
+        }
+    };
+    if judgment.is_some() && judgments.as_ref().is_some_and(|arr| !arr.is_empty()) {
+        return Err(ApiError::bad_request(
+            "invalid_judgment",
+            "Provide either judgment or judgments, not both.",
+        ));
+    }
+    let multi_requires_human = judgments.as_ref().is_some_and(|arr| {
+        arr.iter().any(|entry| {
+            entry
+                .get("verdicts")
+                .and_then(Value::as_array)
+                .is_some_and(|vs| {
+                    vs.iter()
+                        .any(|v| v.get("authority").and_then(Value::as_str) == Some("human"))
+                })
+        })
+    });
     let requires_human = judgment
         .as_ref()
-        .is_some_and(|j| j.authority.as_str() == "human");
+        .is_some_and(|j| j.authority.as_str() == "human")
+        || multi_requires_human;
     let verified_signer = verify_write_gate(
         state,
         request,
@@ -1579,7 +1727,9 @@ fn check(state: &AppState, wish_id: &str, request: &Request) -> ApiResult {
             })
         })
         .unwrap_or(false);
-    if judgment.is_some() && !has_semantic_gate {
+    if (judgment.is_some() || judgments.as_ref().is_some_and(|a| !a.is_empty()))
+        && !has_semantic_gate
+    {
         return Err(ApiError::bad_request(
             "invalid_judgment",
             format!("Stage {stage_id} has no semantic exit checkpoint to judge."),
@@ -1632,6 +1782,19 @@ fn check(state: &AppState, wish_id: &str, request: &Request) -> ApiResult {
             "rationale": judgment.rationale,
             "artifact_snapshot_digest": candidate_snapshot_digest,
         });
+    }
+    if let Some(mut judgments) = judgments {
+        for entry in &mut judgments {
+            if let Some(verdicts) = entry.get_mut("verdicts").and_then(Value::as_array_mut) {
+                for verdict in verdicts {
+                    if let Some(obj) = verdict.as_object_mut() {
+                        obj.entry("artifact_snapshot_digest".to_owned())
+                            .or_insert_with(|| json!(candidate_snapshot_digest));
+                    }
+                }
+            }
+        }
+        result["judgments"] = Value::Array(judgments);
     }
     let attempt_uri = format!("cache/web/attempts/{wish_id}-{}.json", uuid::Uuid::new_v4());
     let attempt_path = project_path(&state.project_root, &attempt_uri)?;
@@ -1838,11 +2001,29 @@ const SIMPLE_FLOW_CHECKPOINTS: &[&str] = &[
 /// The SimpleFlow semantic gate, which accepts a semantic library checkpoint.
 const SIMPLE_FLOW_SEMANTIC_CHECKPOINT: &str = "verificationAccepted";
 
-/// Library-bound gates per SPEC 9.3: the four syntactic gates and the single
-/// SimpleFlow semantic gate.
+const DEV_FLOW_SYNTACTIC_CHECKPOINTS: &[&str] = &[
+    "designSyntacticAccepted",
+    "implSyntacticAccepted",
+    "ruleSyntacticAccepted",
+    "goalEvidenceAccepted",
+];
+
+const DEV_FLOW_SEMANTIC_CHECKPOINTS: &[&str] = &[
+    "designFormatAccepted",
+    "designSemanticAccepted",
+    "ruleFormatAccepted",
+    "ruleSemanticAccepted",
+    "goalPanelAccepted",
+    "humanReleaseAccepted",
+];
+
+/// Library-bound gates per SPEC 9.3: the four syntactic gates, the single
+/// SimpleFlow semantic gate, and the ten dev-flow checkpoints.
 fn library_bindable_checkpoint(checkpoint_id: &str) -> bool {
     SIMPLE_FLOW_CHECKPOINTS.contains(&checkpoint_id)
         || checkpoint_id == SIMPLE_FLOW_SEMANTIC_CHECKPOINT
+        || DEV_FLOW_SYNTACTIC_CHECKPOINTS.contains(&checkpoint_id)
+        || DEV_FLOW_SEMANTIC_CHECKPOINTS.contains(&checkpoint_id)
 }
 
 struct BindingRequest {
@@ -1908,13 +2089,20 @@ fn create_wish(state: &AppState, request: &Request) -> ApiResult {
         }
     };
     let flow_id = required_string(object, "flow_id")?;
-    if !matches!(flow_id.as_str(), "simple-flow" | "wish-verify") {
+    if !matches!(flow_id.as_str(), "simple-flow" | "wish-verify" | "dev-flow") {
         return Err(ApiError::bad_request(
             "invalid_flow",
-            "flow_id must be simple-flow or wish-verify.",
+            "flow_id must be simple-flow, wish-verify, or dev-flow.",
         ));
     }
     let bindings = parse_bindings(&flow_id, object.get("checks"))?;
+    let stage_checks = object.get("stage_checks").cloned();
+    if stage_checks.as_ref().is_some_and(|v| !v.is_null()) && flow_id != "dev-flow" {
+        return Err(ApiError::bad_request(
+            "invalid_checks",
+            "stage_checks is only supported for dev-flow.",
+        ));
+    }
     let verified_signer = verify_write_gate(
         state,
         request,
@@ -1938,11 +2126,15 @@ fn create_wish(state: &AppState, request: &Request) -> ApiResult {
     let source_content = wish_sysml
         .unwrap_or_else(|| wish_source(&wish_id, &title, description.as_deref(), &flow_id));
     write_project_file(&source_path, source_content.as_bytes())?;
-    let non_default = bindings.iter().any(|binding| binding.mode != "default");
+    let has_stage_checks = stage_checks
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let non_default = bindings.iter().any(|binding| binding.mode != "default") || has_stage_checks;
     let checks_uri = if non_default {
         let uri = format!("cache/web/checks/{wish_id}.json");
         let path = project_path(&state.project_root, &uri)?;
-        let config = json!({
+        let mut config = json!({
             "schema_version": 1,
             "checks": bindings
                 .iter()
@@ -1960,6 +2152,9 @@ fn create_wish(state: &AppState, request: &Request) -> ApiResult {
                 })
                 .collect::<Vec<_>>(),
         });
+        if has_stage_checks {
+            config["stage_checks"] = stage_checks.unwrap_or_else(|| json!([]));
+        }
         write_project_file(
             &path,
             &serde_json::to_vec_pretty(&config)
@@ -2030,9 +2225,13 @@ fn create_wish(state: &AppState, request: &Request) -> ApiResult {
 /// The library kind a gate requires, or `None` when the gate cannot be
 /// library-bound (structural validation has already rejected that case).
 fn required_library_kind(checkpoint_id: &str) -> Option<&'static str> {
-    if SIMPLE_FLOW_CHECKPOINTS.contains(&checkpoint_id) {
+    if SIMPLE_FLOW_CHECKPOINTS.contains(&checkpoint_id)
+        || DEV_FLOW_SYNTACTIC_CHECKPOINTS.contains(&checkpoint_id)
+    {
         Some("syntactic")
-    } else if checkpoint_id == SIMPLE_FLOW_SEMANTIC_CHECKPOINT {
+    } else if checkpoint_id == SIMPLE_FLOW_SEMANTIC_CHECKPOINT
+        || DEV_FLOW_SEMANTIC_CHECKPOINTS.contains(&checkpoint_id)
+    {
         Some("semantic")
     } else {
         None
@@ -2154,10 +2353,10 @@ fn parse_bindings(flow_id: &str, value: Option<&Value>) -> Result<Vec<BindingReq
     let entries = value
         .as_array()
         .ok_or_else(|| ApiError::bad_request("invalid_checks", "checks must be an array."))?;
-    if flow_id != "simple-flow" && !entries.is_empty() {
+    if !matches!(flow_id, "simple-flow" | "dev-flow") && !entries.is_empty() {
         return Err(ApiError::bad_request(
             "invalid_checks",
-            "Custom check bindings are only supported for simple-flow.",
+            "Custom check bindings are only supported for simple-flow or dev-flow.",
         ));
     }
     let mut seen = BTreeSet::new();
@@ -2191,10 +2390,12 @@ fn parse_bindings(flow_id: &str, value: Option<&Value>) -> Result<Vec<BindingReq
         };
         match mode.as_str() {
             "default" => {
-                if !SIMPLE_FLOW_CHECKPOINTS.contains(&checkpoint_id.as_str()) {
+                if !SIMPLE_FLOW_CHECKPOINTS.contains(&checkpoint_id.as_str())
+                    && !DEV_FLOW_SYNTACTIC_CHECKPOINTS.contains(&checkpoint_id.as_str())
+                {
                     return Err(ApiError::bad_request(
                         "invalid_checks",
-                        format!("{checkpoint_id} is not a simple-flow syntactic checkpoint."),
+                        format!("{checkpoint_id} is not a bindable syntactic checkpoint."),
                     ));
                 }
                 bindings.push(BindingRequest {
@@ -4037,7 +4238,7 @@ mod tests {
         let state = test_state(&project, FakeLifecycle::default());
         let data = ok_data(&get(&state, "/api/flows"));
         let flows = data["flows"].as_array().unwrap();
-        assert_eq!(flows.len(), 2);
+        assert_eq!(flows.len(), 3);
 
         let simple = &flows[0];
         assert_eq!(simple["flow_id"], "simple-flow");
@@ -4105,7 +4306,114 @@ mod tests {
         assert_eq!(wish_verify["stages"][0]["title"], "Wish");
         assert_eq!(wish_verify["stages"][1]["title"], "Verification");
 
+        let dev_flow = &flows[2];
+        assert_eq!(dev_flow["flow_id"], "dev-flow");
+        assert_eq!(dev_flow["title"], "DevFlow");
+        assert_eq!(dev_flow["custom_checks_supported"], true);
+        assert_eq!(dev_flow["stages"].as_array().unwrap().len(), 4);
+        assert_eq!(dev_flow["checkpoints"].as_array().unwrap().len(), 10);
+
         assert!(data.get("agents").is_none());
+    }
+
+    #[test]
+    fn dev_flow_detail_projects_rejected_return_context_policy_and_verdict_notes() {
+        let mut plan = designed_dev_flow_plan();
+        plan.plan_uri = "cache/xdesign/dev-wish/plan.json".into();
+        let plan_bytes = serde_json::to_vec_pretty(&json!({
+            "plan_id": plan.plan_id,
+            "initial_stage_id": plan.initial_stage_id,
+            "stages": plan.stages,
+            "checkpoints": plan.checkpoints,
+        }))
+        .unwrap();
+        let plan_sha = crate::core::sha256_bytes(&plan_bytes);
+        let projected_plan = plan_projection(&plan_bytes, &plan_sha).unwrap();
+        assert_eq!(
+            projected_plan["stages"][2]["on_reject_stage_id"],
+            "design"
+        );
+        assert_eq!(
+            projected_plan["checkpoints"][2]["review_policy"]["min_judges"],
+            3
+        );
+        assert_eq!(
+            projected_plan["checkpoints"][8]["review_policy"]["min_judges"],
+            4
+        );
+
+        let run_json = json!({
+            "run_id": "11111111-1111-4111-8111-111111111111",
+            "execution_type": "FlowRun",
+            "plan_id": "designedDevFlow",
+            "status": "active",
+            "current_visit": 4,
+            "visits": [
+                {"stage_id": "design", "visit_index": 0, "status": "completed", "activities": [], "assessments": []},
+                {"stage_id": "implement", "visit_index": 0, "status": "completed", "activities": [], "assessments": []},
+                {
+                    "stage_id": "rule_check",
+                    "visit_index": 0,
+                    "status": "rejected",
+                    "activities": [],
+                    "assessments": [{
+                        "checkpoint_id": "ruleSemanticAccepted",
+                        "outcome": "failed",
+                        "assessor": "reviewer-a",
+                        "rationale": "missing error spec",
+                        "evidence_uris": [],
+                        "judge_verdicts": [{
+                            "authority": "agent",
+                            "identity": "reviewer-a",
+                            "outcome": "failed",
+                            "rationale": "missing error spec",
+                            "artifact_snapshot_digest": "0".repeat(64),
+                            "out_of_scope_notes": ["defer v0.2 naming"],
+                            "crystallize_candidates": [{
+                                "stage_id": "design",
+                                "suggested_rule_id": "error-codes-present",
+                                "condition": "Enumerate error codes",
+                                "counterexample_hint": "uml-api.md omitted failures"
+                            }]
+                        }]
+                    }]
+                },
+                {"stage_id": "goal_review", "visit_index": 0, "status": "pending", "activities": [], "assessments": []},
+                {
+                    "stage_id": "design",
+                    "visit_index": 1,
+                    "status": "active",
+                    "activities": [],
+                    "assessments": [],
+                    "returned_from": {
+                        "from_stage_id": "rule_check",
+                        "from_visit_index": 0,
+                        "failed_checkpoint_ids": ["ruleSemanticAccepted"],
+                        "reasons": ["ruleSemanticAccepted: missing error spec"],
+                        "occurred_at": "2026-12-19T09:00:00Z"
+                    }
+                }
+            ]
+        });
+        let run_bytes = serde_json::to_vec(&run_json).unwrap();
+        let projected_run = run_projection(&run_bytes).unwrap();
+        let events = derive_events(&projected_plan, &projected_run, "dev-flow");
+        assert!(events.iter().any(|e| e["kind"] == "return_to_stage"));
+        assert!(events
+            .iter()
+            .any(|e| e["kind"] == "returned" && e["returned_from"]["from_stage_id"] == "rule_check"));
+        let assessment = events
+            .iter()
+            .find(|e| e["kind"] == "assessment")
+            .unwrap();
+        assert_eq!(
+            assessment["judge_verdicts"][0]["out_of_scope_notes"][0],
+            "defer v0.2 naming"
+        );
+        assert_eq!(
+            assessment["judge_verdicts"][0]["crystallize_candidates"][0]["suggested_rule_id"],
+            "error-codes-present"
+        );
     }
 
     // ------------------------------------------------------------------

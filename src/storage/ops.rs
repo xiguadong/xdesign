@@ -290,7 +290,7 @@ fn validate_request(request: &RsSaveRequest) -> Result<(), RsStoreError> {
                 "wish metadata requires string flow_id, registry_uri and run_uri".into(),
             ));
         };
-        if !matches!(flow_id, "simple-flow" | "wish-verify") {
+        if !matches!(flow_id, "simple-flow" | "wish-verify" | "dev-flow") {
             return Err(RsStoreError::InvalidInput(format!(
                 "unsupported wish flow_id: {flow_id}"
             )));
@@ -1372,6 +1372,9 @@ struct PlanStage {
     next_stage_ids: Vec<String>,
     exit_checkpoint_ids: Vec<String>,
     completes_flow: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    on_reject_stage_id: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -1390,6 +1393,9 @@ struct PlanCheckpoint {
     #[serde(default)]
     #[allow(dead_code)]
     library: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    review_policy: Option<crate::core::RsReviewPolicy>,
 }
 
 #[allow(dead_code)]
@@ -1484,7 +1490,7 @@ fn wish_projection(
         .get("run_uri")
         .and_then(Value::as_str)
         .ok_or_else(|| RsStoreError::Integrity("wish metadata has no run_uri".into()))?;
-    if !matches!(flow_id, "simple-flow" | "wish-verify")
+    if !matches!(flow_id, "simple-flow" | "wish-verify" | "dev-flow")
         || !valid_uri(registry_uri)
         || !valid_uri(run_uri)
     {
@@ -1497,6 +1503,7 @@ fn wish_projection(
     let expected_plan_id = match flow_id {
         "simple-flow" => "designedSimpleFlow",
         "wish-verify" => "designedWishVerifyFlow",
+        "dev-flow" => "designedDevFlow",
         _ => return Err(RsStoreError::Integrity("unsupported wish flow".into())),
     };
     let run_uuid = uuid::Uuid::parse_str(&registry.run_id)
@@ -1586,7 +1593,10 @@ fn wish_projection(
     }
     for visit in &run.visits {
         if let Some(directory) = &run.artifact_snapshot_directory {
-            if visit.status() == crate::core::RsStageStatus::Completed {
+            if matches!(
+                visit.status(),
+                crate::core::RsStageStatus::Completed | crate::core::RsStageStatus::Rejected
+            ) {
                 if visit.artifact_snapshots().len() != visit.artifact_digests().len() {
                     return Err(RsStoreError::Integrity(
                         "completed stage has an incomplete artifact snapshot map".into(),
@@ -1700,6 +1710,7 @@ fn validate_retained_revision(
     let validated = match registry.flow_id.as_str() {
         "simple-flow" => crate::simple_flow::validate_designed_plan(&plan),
         "wish-verify" => crate::wish_verify::validate_wish_verify_plan(&plan),
+        "dev-flow" => crate::dev_flow::validate_dev_flow_plan(&plan),
         _ => return Err(RsStoreError::Integrity("unsupported retained flow".into())),
     };
     validated.map_err(|e| RsStoreError::Integrity(format!("retained flow: {e:?}")))?;

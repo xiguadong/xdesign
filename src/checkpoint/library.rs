@@ -133,6 +133,8 @@ pub struct RsCheckpointHistory {
     pub criteria: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judges: Option<RsCheckpointJudges>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_policy: Option<crate::core::RsReviewPolicy>,
     #[serde(default)]
     pub tags: Vec<String>,
 }
@@ -162,6 +164,8 @@ pub struct RsCheckpointEntry {
     pub criteria: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judges: Option<RsCheckpointJudges>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_policy: Option<crate::core::RsReviewPolicy>,
     pub version: u32,
     pub created_at: String,
     pub updated_at: String,
@@ -182,6 +186,7 @@ impl RsCheckpointEntry {
             executor: self.executor.clone(),
             criteria: self.criteria.clone(),
             judges: self.judges.clone(),
+            review_policy: self.review_policy.clone(),
             tags: self.tags.clone(),
         }
     }
@@ -226,6 +231,8 @@ pub struct RsCheckpointSaveRequest {
     pub criteria: Vec<String>,
     #[serde(default)]
     pub judges: Option<RsCheckpointJudges>,
+    #[serde(default)]
+    pub review_policy: Option<crate::core::RsReviewPolicy>,
     #[serde(default)]
     pub create_script: Option<String>,
     #[serde(default)]
@@ -453,6 +460,7 @@ pub fn builtin_entries() -> Vec<RsCheckpointEntry> {
                 checker_id: Some(checker.checker_id.clone()),
                 criteria: vec![],
                 judges: None,
+                review_policy: None,
                 version: 1,
                 created_at: BUILTIN_TIMESTAMP.into(),
                 updated_at: BUILTIN_TIMESTAMP.into(),
@@ -512,6 +520,7 @@ pub fn builtin_entries() -> Vec<RsCheckpointEntry> {
                 agent: true,
                 human: true,
             }),
+            review_policy: None,
             version: 1,
             created_at: BUILTIN_TIMESTAMP.into(),
             updated_at: BUILTIN_TIMESTAMP.into(),
@@ -617,9 +626,10 @@ fn validate_entry_shape(
                 .iter()
                 .any(|criterion| !criterion.trim().is_empty())
                 || entry.judges.as_ref().is_some_and(RsCheckpointJudges::any)
+                || entry.review_policy.is_some()
             {
                 return Err(RsCheckpointError::Invalid(format!(
-                    "checkpoint {}: a syntactic checkpoint cannot carry criteria or judges",
+                    "checkpoint {}: a syntactic checkpoint cannot carry criteria, judges, or review_policy",
                     entry.checkpoint_id
                 )));
             }
@@ -708,6 +718,16 @@ fn validate_entry_shape(
             if !entry.judges.as_ref().is_some_and(RsCheckpointJudges::any) {
                 return Err(RsCheckpointError::Invalid(format!(
                     "checkpoint {}: a semantic checkpoint needs a judges object with at least one permitted judge",
+                    entry.checkpoint_id
+                )));
+            }
+            if entry
+                .review_policy
+                .as_ref()
+                .is_some_and(|policy| !policy.valid())
+            {
+                return Err(RsCheckpointError::Invalid(format!(
+                    "checkpoint {}: invalid review_policy (requires min_judges >= 1 and 1 <= required_approvals <= min_judges)",
                     entry.checkpoint_id
                 )));
             }
@@ -900,6 +920,7 @@ pub fn save(
         checker_id: request.checker_id.clone(),
         criteria: request.criteria.clone(),
         judges: request.judges.clone(),
+        review_policy: request.review_policy.clone(),
         version,
         created_at,
         updated_at: now,
@@ -1361,6 +1382,7 @@ mod tests {
             checker_id: None,
             criteria: vec![],
             judges: None,
+            review_policy: None,
             create_script: None,
             version: None,
             created_at: None,
@@ -1388,6 +1410,7 @@ mod tests {
                 agent: true,
                 human: false,
             }),
+            review_policy: None,
             create_script: None,
             version: None,
             created_at: None,
@@ -1656,6 +1679,7 @@ mod tests {
             checker_id: Some("energyBudgetCheck".into()),
             criteria: vec![],
             judges: None,
+            review_policy: None,
             create_script: Some("scaffold".into()),
             version: None,
             created_at: None,
