@@ -110,6 +110,8 @@ pub struct VerifiedSigner {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthStatusReport {
     pub auth_mode: AuthMode,
+    pub recorded_auth_mode: AuthMode,
+    pub signature_enforcement: bool,
     pub store_id: String,
     pub registry_revision: u64,
     pub active_key_count: usize,
@@ -168,11 +170,18 @@ pub fn load_registry(store: &RsStore) -> Result<Option<(u64, AuthRegistryState)>
     }
 }
 
-pub fn auth_mode(store: &RsStore) -> Result<AuthMode, AuthError> {
+pub fn recorded_auth_mode(store: &RsStore) -> Result<AuthMode, AuthError> {
     Ok(match load_registry(store)? {
         Some((_, state)) => state.auth_mode,
         None => AuthMode::LocalUnsigned,
     })
+}
+
+pub fn auth_mode(store: &RsStore) -> Result<AuthMode, AuthError> {
+    if !super::signature_enforcement_enabled() {
+        return Ok(AuthMode::LocalUnsigned);
+    }
+    recorded_auth_mode(store)
 }
 
 pub fn load_audit_head(store: &RsStore) -> Result<Option<(u64, AuthAuditEntry)>, AuthError> {
@@ -184,9 +193,10 @@ pub fn load_audit_head(store: &RsStore) -> Result<Option<(u64, AuthAuditEntry)>,
 }
 
 pub fn list_keys(store: &RsStore) -> Result<(AuthMode, Vec<RegisteredKey>), AuthError> {
+    let effective = auth_mode(store)?;
     match load_registry(store)? {
-        Some((_, state)) => Ok((state.auth_mode, state.keys)),
-        None => Ok((AuthMode::LocalUnsigned, Vec::new())),
+        Some((_, state)) => Ok((effective, state.keys)),
+        None => Ok((effective, Vec::new())),
     }
 }
 
@@ -211,9 +221,15 @@ pub fn list_audit_entries(
 }
 
 pub fn auth_status(store: &RsStore) -> Result<AuthStatusReport, AuthError> {
-    let (auth_mode, registry_revision, keys) = match load_registry(store)? {
+    let (recorded_mode, registry_revision, keys) = match load_registry(store)? {
         Some((rev, state)) => (state.auth_mode, rev, state.keys),
         None => (AuthMode::LocalUnsigned, 0, Vec::new()),
+    };
+    let signature_enforcement = super::signature_enforcement_enabled();
+    let effective_mode = if signature_enforcement {
+        recorded_mode
+    } else {
+        AuthMode::LocalUnsigned
     };
     let active_key_count = keys
         .iter()
@@ -224,7 +240,9 @@ pub fn auth_status(store: &RsStore) -> Result<AuthStatusReport, AuthError> {
         None => (0, GENESIS_HASH.to_owned()),
     };
     Ok(AuthStatusReport {
-        auth_mode,
+        auth_mode: effective_mode,
+        recorded_auth_mode: recorded_mode,
+        signature_enforcement,
         store_id: store.store_id().to_owned(),
         registry_revision,
         active_key_count,
@@ -721,6 +739,70 @@ pub fn revoke_key(
     Ok((updated, audit))
 }
 
+/// Transition a store's `auth-registry` back to `local_unsigned` while keeping
+/// historical registered keys intact so past audit entries remain verifiable.
+pub fn disable_auth(
+    store: &RsStore,
+    reason: Option<&str>,
+) -> Result<(u64, AuthRegistryState), AuthError> {
+    let clean_reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let Some((current_rev, mut registry)) = load_registry(store)? else {
+        return Ok((
+            0,
+            AuthRegistryState {
+                schema_version: AUTH_SCHEMA_VERSION,
+                auth_mode: AuthMode::LocalUnsigned,
+                keys: Vec::new(),
+                change: RegistryChange {
+                    action: "auth.disable".into(),
+                    target_key_id: "project".into(),
+                    role: None,
+                    reason: clean_reason,
+                },
+                envelope: None,
+            },
+        ));
+    };
+    if registry.auth_mode == AuthMode::LocalUnsigned {
+        return Ok((current_rev, registry));
+    }
+    registry.auth_mode = AuthMode::LocalUnsigned;
+    registry.change = RegistryChange {
+        action: "auth.disable".into(),
+        target_key_id: "project".into(),
+        role: None,
+        reason: clean_reason.clone(),
+    };
+    registry.envelope = None;
+
+    let save_req = RsSaveRequest {
+        schema_version: 1,
+        operation_id: format!("auth-registry-disable-{}", uuid::Uuid::new_v4()),
+        item_id: REGISTRY_ITEM_ID.into(),
+        kind: REGISTRY_ITEM_KIND.into(),
+        expected_revision: current_rev,
+        metadata: to_metadata_map(&registry)?,
+        materials: Vec::new(),
+        result: json!({
+            "action": "auth.disable",
+            "auth_mode": AuthMode::LocalUnsigned,
+            "reason": clean_reason,
+        }),
+    };
+    let anchor = store.root().parent().unwrap_or_else(|| store.root());
+    let receipt = store.save(anchor, &save_req).map_err(map_store_error)?;
+    if receipt.outcome != RsOperationOutcome::Committed {
+        return Err(AuthError::conflict(
+            "registry_conflict",
+            "concurrent update modified auth-registry; retry",
+        ));
+    }
+    Ok((receipt.revision.unwrap_or(current_rev + 1), registry))
+}
+
 /// Offline cryptographic verification of the entire `auth-registry` history
 /// and hash-chained `auth-audit` trail inside `store`.
 pub fn verify_audit_chain(store: &RsStore) -> Result<AuditVerificationReport, AuthError> {
@@ -808,6 +890,9 @@ pub fn verify_audit_chain(store: &RsStore) -> Result<AuditVerificationReport, Au
                         }
                     }
                 }
+                (_, None)
+                    if state.change.action == "auth.disable"
+                        && state.auth_mode == AuthMode::LocalUnsigned => {}
                 (_, None) => findings.push(AuditFinding {
                     scope: "auth-registry".into(),
                     revision: rev.revision,

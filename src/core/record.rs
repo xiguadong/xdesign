@@ -51,6 +51,9 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Upper bound on serialized JSON bytes for `RsJudgeVerdict::payload`.
+pub const MAX_VERDICT_PAYLOAD_BYTES: usize = 65_536;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RsJudgeVerdict {
@@ -73,6 +76,10 @@ pub struct RsJudgeVerdict {
     pub suggested_return_stage: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub arbiter: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

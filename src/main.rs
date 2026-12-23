@@ -342,6 +342,31 @@ fn main() {
         );
         std::process::exit(code);
     }
+    if args.get(1).map(String::as_str) == Some("pm") {
+        let (reply, code) = xdesign::pm::dispatch(&args[2..]);
+        let rendered = serde_json::to_string_pretty(&reply).expect("JSON pm response");
+        if reply["ok"] == true {
+            println!("{rendered}");
+        } else {
+            eprintln!("{rendered}");
+        }
+        std::process::exit(code);
+    }
+    if args.get(1).map(String::as_str) == Some("locks") {
+        match stage_cli::locks::dispatch_locks(&args[2..]) {
+            Ok((reply, code)) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reply).expect("JSON locks response")
+                );
+                std::process::exit(code);
+            }
+            Err(error) => {
+                eprintln!("xdesign locks: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
     if args.get(1).map(String::as_str) == Some("store") {
         let (reply, code) = xdesign::storage::cli::dispatch(&args[2..]);
         let rendered = serde_json::to_string_pretty(&reply).expect("JSON store response");
@@ -354,7 +379,7 @@ fn main() {
     }
     if matches!(
         args.get(1).map(String::as_str),
-        Some("init" | "next" | "check" | "inspect")
+        Some("init" | "next" | "check" | "act" | "signoff" | "verify" | "inspect")
     ) {
         match xdesign::auth::cli::has_remote_selector(&args[1..]) {
             Ok(Some((url, key))) => {

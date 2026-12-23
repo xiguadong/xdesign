@@ -692,9 +692,9 @@ fn validate_entry_shape(
             }
         }
         RsCheckpointKind::Semantic => {
-            if !entry.rules.is_empty() || !entry.inputs.is_empty() || entry.executor.is_some() {
+            if !entry.rules.is_empty() || !entry.inputs.is_empty() {
                 return Err(RsCheckpointError::Invalid(format!(
-                    "checkpoint {}: a semantic checkpoint cannot carry rules, inputs or an executor",
+                    "checkpoint {}: a semantic checkpoint cannot carry rules or inputs",
                     entry.checkpoint_id
                 )));
             }
@@ -720,6 +720,21 @@ fn validate_entry_shape(
                     "checkpoint {}: a semantic checkpoint needs a judges object with at least one permitted judge",
                     entry.checkpoint_id
                 )));
+            }
+            if let Some(executor) = entry.executor.as_ref() {
+                if !entry.judges.as_ref().is_some_and(|j| j.agent) {
+                    return Err(RsCheckpointError::Invalid(format!(
+                        "checkpoint {}: a human-only semantic checkpoint cannot carry an executor",
+                        entry.checkpoint_id
+                    )));
+                }
+                if executor.mode != RsCheckpointExecutorMode::Script {
+                    return Err(RsCheckpointError::Invalid(format!(
+                        "checkpoint {}: semantic checkpoint executor must use mode 'script'",
+                        entry.checkpoint_id
+                    )));
+                }
+                validate_executor_shape(entry, executor, root, script_must_exist)?;
             }
             if entry
                 .review_policy

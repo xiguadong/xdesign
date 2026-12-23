@@ -2952,6 +2952,8 @@ fn api_auth_status(state: &AppState) -> ApiResult {
         }
         None => Ok(http::json_ok(json!({
             "auth_mode": crate::auth::AuthMode::LocalUnsigned,
+            "recorded_auth_mode": crate::auth::AuthMode::LocalUnsigned,
+            "signature_enforcement": crate::auth::signature_enforcement_enabled(),
             "store_id": Value::Null,
             "registry_revision": 0,
             "active_key_count": 0,

@@ -1,14 +1,14 @@
 //! CLI handlers for `identity`, `project auth`, `key`, `audit`, `target`, and
 //! `whoami`, plus helper routines for local direct-CLI write signing.
 
-use super::client::{get_json, post_signed_json};
+use super::client::{get_json, post_json_maybe_signed, post_signed_json};
 use super::envelope::{sign_envelope, SignedEnvelope};
 use super::identity::{
     current_key_id, default_identity_dir, init_identity, list_identities, load_private_identity,
     select_current_identity, summarize_identity, IdentityRegistration,
 };
 use super::store::{
-    add_key, auth_mode, auth_status, bootstrap_auth, list_audit_entries, list_keys,
+    add_key, auth_mode, auth_status, bootstrap_auth, disable_auth, list_audit_entries, list_keys,
     record_audit_entry, revoke_key, verify_audit_chain, verify_envelope, VerifiedSigner,
 };
 use super::target::{
@@ -234,6 +234,7 @@ pub fn dispatch_project(args: &[String]) -> (Value, i32) {
             json!({
                 "usage": [
                     "xdesign project auth init (--owner REG_FILE | --token xdreg1:...) [--store-root PATH]",
+                    "xdesign project auth disable [--reason TEXT] [--store-root PATH]",
                     "xdesign project auth status [--store-root PATH | --remote URL | --target NAME]",
                 ]
             }),
@@ -245,13 +246,17 @@ pub fn dispatch_project(args: &[String]) -> (Value, i32) {
             Ok(data) => ok_reply("project auth init", data),
             Err(err) => err_reply("project auth init", err),
         },
+        "disable" => match run_project_auth_disable(&args[2..]) {
+            Ok(data) => ok_reply("project auth disable", data),
+            Err(err) => err_reply("project auth disable", err),
+        },
         "status" => match run_project_auth_status(&args[2..]) {
             Ok(data) => ok_reply("project auth status", data),
             Err(err) => err_reply("project auth status", err),
         },
         _ => err_reply(
             "project auth",
-            AuthError::invalid_input("expected 'init' or 'status' after 'project auth'"),
+            AuthError::invalid_input("expected 'init', 'disable', or 'status' after 'project auth'"),
         ),
     }
 }
@@ -313,6 +318,19 @@ fn run_project_auth_init(args: &[String]) -> Result<Value, AuthError> {
         "owner": registry.keys.first(),
         "audit_seq": audit.seq,
         "entry_sha256": audit.entry_sha256,
+    }))
+}
+
+fn run_project_auth_disable(args: &[String]) -> Result<Value, AuthError> {
+    let store_root_flag = opt_value(args, "--store-root")?;
+    let reason = opt_value(args, "--reason")?;
+    let store = open_local_store(store_root_flag.as_deref(), false)?;
+    let (registry_revision, registry) = disable_auth(&store, reason.as_deref())?;
+    let status = auth_status(&store)?;
+    Ok(json!({
+        "status": status,
+        "registry_revision": registry_revision,
+        "change": registry.change,
     }))
 }
 
@@ -916,7 +934,7 @@ pub fn dispatch_remote_stage(
             if let Some(sc) = stage_checks {
                 body["stage_checks"] = sc;
             }
-            let data = post_signed_json(
+            let data = post_json_maybe_signed(
                 base_url,
                 "/api/wishes",
                 "wish.init",
@@ -944,7 +962,7 @@ pub fn dispatch_remote_stage(
                 }
                 None => json!({}),
             };
-            let data = post_signed_json(
+            let data = post_json_maybe_signed(
                 base_url,
                 &format!("/api/wishes/{wish_id}/check"),
                 "wish.check",
@@ -1003,7 +1021,7 @@ pub fn dispatch_remote_checkpoint(
                 .ok_or_else(|| {
                     AuthError::invalid_input("checkpoint request JSON must contain checkpoint_id")
                 })?;
-            post_signed_json(
+            post_json_maybe_signed(
                 base_url,
                 "/api/checkpoints",
                 "checkpoint.save",

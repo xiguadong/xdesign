@@ -672,6 +672,7 @@ impl RsProcessCheck {
                         "recorded artifact URIs" => {
                             let source_visits: Vec<_> = if stage == "implement"
                                 || plan_json["plan_id"] == "designedDevFlow"
+                                || plan_json["plan_id"] == "designedDevFlowV2"
                             {
                                 vec![visit_json]
                             } else {

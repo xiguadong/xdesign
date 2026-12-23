@@ -1,8 +1,9 @@
 use crate::checkpoint::{RsCheckpointExecutorMode, RsCheckpointKind, RsCheckpointLibrary};
 use crate::core::{
-    valid_checker_id, valid_library_id, valid_relative_path, RsCheckKind, RsCheckerRuleSpec,
-    RsCheckerSpec, RsCheckpointSpec, RsConformanceKind, RsCustomChecker, RsCustomRunner, RsFlowPlan,
-    RsPlanError, RsReviewPolicy, RsStageSpec,
+    sha256_bytes, valid_checker_id, valid_library_id, valid_relative_path, RsCheckKind,
+    RsCheckerRuleSpec, RsCheckerSpec, RsCheckpointSpec, RsConformanceKind, RsCustomChecker,
+    RsCustomRunner, RsFlowPlan, RsPlanError, RsPromptTemplateRef, RsReviewPolicy,
+    RsSemanticExecutorSpec, RsStageActionSpec, RsStageSpec,
 };
 use crate::simple_flow::{valid_custom_command_uri, RsCheckBindingConfig, RsCheckBindingMode};
 use std::collections::{BTreeMap, HashSet};
@@ -10,6 +11,21 @@ use std::collections::{BTreeMap, HashSet};
 pub const DEV_FLOW_PLAN_ID: &str = "designedDevFlow";
 pub const DEV_FLOW_ID: &str = "dev-flow";
 pub const DEV_FLOW_STAGES: [&str; 4] = ["design", "implement", "rule_check", "goal_review"];
+
+pub const DEV_FLOW_V2_PLAN_ID: &str = "designedDevFlowV2";
+pub const DEV_FLOW_V2_ID: &str = "dev-flow-v2";
+pub const DEV_FLOW_V2_STAGES: [&str; 6] = [
+    "requirements",
+    "arch_design",
+    "detail_design",
+    "implement",
+    "rule_check",
+    "goal_review",
+];
+
+pub fn is_dev_flow_plan_id(plan_id: &str) -> bool {
+    matches!(plan_id, DEV_FLOW_PLAN_ID | DEV_FLOW_V2_PLAN_ID)
+}
 
 pub const DEFAULT_CHECKER_URI: &str = "tools/checks/dev_flow_default.py";
 
@@ -74,7 +90,7 @@ def main() -> int:
     ):
         if getattr(args, field) is None:
             fail_input(f"--{field.replace('_', '-')} is required")
-    if args.plan_id != "designedDevFlow":
+    if args.plan_id not in ("designedDevFlow", "designedDevFlowV2"):
         fail_input(f"unsupported plan_id: {args.plan_id}")
     root = Path.cwd().resolve()
     plan_path = (root / args.plan_uri).resolve()
@@ -173,6 +189,9 @@ if __name__ == "__main__":
 
 pub fn default_syntactic_checkpoint_id(stage_id: &str) -> Option<&'static str> {
     match stage_id {
+        "requirements" => Some("reqSyntacticAccepted"),
+        "arch_design" => Some("archSyntacticAccepted"),
+        "detail_design" => Some("detailSyntacticAccepted"),
         "design" => Some("designSyntacticAccepted"),
         "implement" => Some("implSyntacticAccepted"),
         "rule_check" => Some("ruleSyntacticAccepted"),
@@ -183,6 +202,9 @@ pub fn default_syntactic_checkpoint_id(stage_id: &str) -> Option<&'static str> {
 
 pub fn default_syntactic_checker_id(stage_id: &str) -> Option<&'static str> {
     match stage_id {
+        "requirements" => Some("reqSyntacticCheck"),
+        "arch_design" => Some("archSyntacticCheck"),
+        "detail_design" => Some("detailSyntacticCheck"),
         "design" => Some("designSyntacticCheck"),
         "implement" => Some("implSyntacticCheck"),
         "rule_check" => Some("ruleSyntacticCheck"),
@@ -193,6 +215,9 @@ pub fn default_syntactic_checker_id(stage_id: &str) -> Option<&'static str> {
 
 pub fn fixed_semantic_checkpoint_ids(stage_id: &str) -> &'static [&'static str] {
     match stage_id {
+        "requirements" => &["reqSemanticAccepted"],
+        "arch_design" => &["archSemanticAccepted"],
+        "detail_design" => &["detailSemanticAccepted"],
         "design" => &["designFormatAccepted", "designSemanticAccepted"],
         "implement" => &[],
         "rule_check" => &["ruleFormatAccepted", "ruleSemanticAccepted"],
@@ -209,6 +234,23 @@ pub fn all_default_checkpoint_ids() -> [&'static str; 10] {
         "implSyntacticAccepted",
         "ruleSyntacticAccepted",
         "ruleFormatAccepted",
+        "ruleSemanticAccepted",
+        "goalEvidenceAccepted",
+        "goalPanelAccepted",
+        "humanReleaseAccepted",
+    ]
+}
+
+pub fn all_v2_default_checkpoint_ids() -> [&'static str; 12] {
+    [
+        "reqSyntacticAccepted",
+        "reqSemanticAccepted",
+        "archSyntacticAccepted",
+        "archSemanticAccepted",
+        "detailSyntacticAccepted",
+        "detailSemanticAccepted",
+        "implSyntacticAccepted",
+        "ruleSyntacticAccepted",
         "ruleSemanticAccepted",
         "goalEvidenceAccepted",
         "goalPanelAccepted",
@@ -255,6 +297,7 @@ fn syntactic_gate(stage_id: &str) -> RsCheckpointSpec {
         human_may_judge: false,
         library: None,
         review_policy: None,
+        semantic_executor: None,
     }
 }
 
@@ -268,6 +311,7 @@ fn format_policy() -> RsReviewPolicy {
         enforce_goal_scope: true,
         allow_lane_scaling: false,
         allow_arbiter_tiebreak: false,
+        require_payload_schema: None,
     }
 }
 
@@ -281,6 +325,21 @@ fn panel_policy(min_judges: u32) -> RsReviewPolicy {
         enforce_goal_scope: true,
         allow_lane_scaling: false,
         allow_arbiter_tiebreak: false,
+        require_payload_schema: None,
+    }
+}
+
+fn v2_bidirectional_policy(allow_lane_scaling: bool) -> RsReviewPolicy {
+    RsReviewPolicy {
+        min_judges: 2,
+        required_approvals: 2,
+        require_distinct_judges: true,
+        require_independent_judge: true,
+        require_per_criterion_verdicts: true,
+        enforce_goal_scope: true,
+        allow_lane_scaling,
+        allow_arbiter_tiebreak: true,
+        require_payload_schema: None,
     }
 }
 
@@ -294,6 +353,7 @@ fn human_release_policy() -> RsReviewPolicy {
         enforce_goal_scope: true,
         allow_lane_scaling: false,
         allow_arbiter_tiebreak: false,
+        require_payload_schema: None,
     }
 }
 
@@ -360,6 +420,7 @@ pub fn designed_dev_flow_plan() -> RsFlowPlan {
                 human_may_judge: true,
                 library: None,
                 review_policy: Some(format_policy()),
+                semantic_executor: None,
             },
             RsCheckpointSpec {
                 checkpoint_id: "designSemanticAccepted".into(),
@@ -374,6 +435,7 @@ pub fn designed_dev_flow_plan() -> RsFlowPlan {
                 human_may_judge: true,
                 library: None,
                 review_policy: Some(panel_policy(3)),
+                semantic_executor: None,
             },
             syntactic_gate("implement"),
             syntactic_gate("rule_check"),
@@ -389,6 +451,7 @@ pub fn designed_dev_flow_plan() -> RsFlowPlan {
                 human_may_judge: true,
                 library: None,
                 review_policy: Some(format_policy()),
+                semantic_executor: None,
             },
             RsCheckpointSpec {
                 checkpoint_id: "ruleSemanticAccepted".into(),
@@ -403,6 +466,7 @@ pub fn designed_dev_flow_plan() -> RsFlowPlan {
                 human_may_judge: true,
                 library: None,
                 review_policy: Some(panel_policy(3)),
+                semantic_executor: None,
             },
             syntactic_gate("goal_review"),
             RsCheckpointSpec {
@@ -418,6 +482,7 @@ pub fn designed_dev_flow_plan() -> RsFlowPlan {
                 human_may_judge: true,
                 library: None,
                 review_policy: Some(panel_policy(4)),
+                semantic_executor: None,
             },
             RsCheckpointSpec {
                 checkpoint_id: "humanReleaseAccepted".into(),
@@ -431,8 +496,181 @@ pub fn designed_dev_flow_plan() -> RsFlowPlan {
                 human_may_judge: true,
                 library: None,
                 review_policy: Some(human_release_policy()),
+                semantic_executor: None,
             },
         ],
+        actions: vec![],
+        prompts: vec![],
+    }
+}
+
+/// The 6-stage `dev-flow-v2` blueprint separating requirements, L1 architecture,
+/// and L2 detailed design before implementation, rule checks, and goal review.
+pub fn designed_dev_flow_v2_plan() -> RsFlowPlan {
+    RsFlowPlan {
+        plan_id: DEV_FLOW_V2_PLAN_ID.into(),
+        plan_uri: String::new(),
+        plan_sha256: String::new(),
+        initial_stage_id: "requirements".into(),
+        stages: vec![
+            RsStageSpec {
+                stage_id: "requirements".into(),
+                next_stage_ids: vec!["arch_design".into()],
+                exit_checkpoint_ids: vec![
+                    "reqSyntacticAccepted".into(),
+                    "reqSemanticAccepted".into(),
+                ],
+                completes_flow: false,
+                on_reject_stage_id: None,
+            },
+            RsStageSpec {
+                stage_id: "arch_design".into(),
+                next_stage_ids: vec!["detail_design".into()],
+                exit_checkpoint_ids: vec![
+                    "archSyntacticAccepted".into(),
+                    "archSemanticAccepted".into(),
+                ],
+                completes_flow: false,
+                on_reject_stage_id: None,
+            },
+            RsStageSpec {
+                stage_id: "detail_design".into(),
+                next_stage_ids: vec!["implement".into()],
+                exit_checkpoint_ids: vec![
+                    "detailSyntacticAccepted".into(),
+                    "detailSemanticAccepted".into(),
+                ],
+                completes_flow: false,
+                on_reject_stage_id: None,
+            },
+            RsStageSpec {
+                stage_id: "implement".into(),
+                next_stage_ids: vec!["rule_check".into()],
+                exit_checkpoint_ids: vec!["implSyntacticAccepted".into()],
+                completes_flow: false,
+                on_reject_stage_id: None,
+            },
+            RsStageSpec {
+                stage_id: "rule_check".into(),
+                next_stage_ids: vec!["goal_review".into()],
+                exit_checkpoint_ids: vec![
+                    "ruleSyntacticAccepted".into(),
+                    "ruleSemanticAccepted".into(),
+                ],
+                completes_flow: false,
+                on_reject_stage_id: Some("detail_design".into()),
+            },
+            RsStageSpec {
+                stage_id: "goal_review".into(),
+                next_stage_ids: vec![],
+                exit_checkpoint_ids: vec![
+                    "goalEvidenceAccepted".into(),
+                    "goalPanelAccepted".into(),
+                    "humanReleaseAccepted".into(),
+                ],
+                completes_flow: true,
+                on_reject_stage_id: Some("detail_design".into()),
+            },
+        ],
+        checkpoints: vec![
+            syntactic_gate("requirements"),
+            RsCheckpointSpec {
+                checkpoint_id: "reqSemanticAccepted".into(),
+                stage_id: "requirements".into(),
+                kind: RsCheckKind::Semantic,
+                criteria: vec![
+                    "Confirm: the decomposed structured requirements, acceptance criteria, oracles, and independent test vectors satisfy the original wish without scope drift.".into(),
+                    "Falsify: no ambiguous glossary terms, hidden contradictions, untestable claims, or unapproved scope reductions remain.".into(),
+                ],
+                checker: None,
+                agent_may_judge: true,
+                human_may_judge: true,
+                library: None,
+                review_policy: Some(v2_bidirectional_policy(false)),
+                semantic_executor: None,
+            },
+            syntactic_gate("arch_design"),
+            RsCheckpointSpec {
+                checkpoint_id: "archSemanticAccepted".into(),
+                stage_id: "arch_design".into(),
+                kind: RsCheckKind::Semantic,
+                criteria: vec![
+                    "Confirm: L1 module decomposition, unidirectional dependencies, and boundary ports allocate every frozen requirement cleanly.".into(),
+                    "Falsify: no implicit cross-module coupling, broken performance/resource assumptions, or scope leakage exists.".into(),
+                ],
+                checker: None,
+                agent_may_judge: true,
+                human_may_judge: true,
+                library: None,
+                review_policy: Some(v2_bidirectional_policy(false)),
+                semantic_executor: None,
+            },
+            syntactic_gate("detail_design"),
+            RsCheckpointSpec {
+                checkpoint_id: "detailSemanticAccepted".into(),
+                stage_id: "detail_design".into(),
+                kind: RsCheckKind::Semantic,
+                criteria: vec![
+                    "Confirm: generated interfaces, invariants, and executable behavior specifications support every in-scope requirement and goal.".into(),
+                    "Falsify: deletion, merge, and replacement alternatives plus boundary/failure counterexamples are addressed without unresolved P0 defects.".into(),
+                ],
+                checker: None,
+                agent_may_judge: true,
+                human_may_judge: true,
+                library: None,
+                review_policy: Some(v2_bidirectional_policy(false)),
+                semantic_executor: None,
+            },
+            syntactic_gate("implement"),
+            syntactic_gate("rule_check"),
+            RsCheckpointSpec {
+                checkpoint_id: "ruleSemanticAccepted".into(),
+                stage_id: "rule_check".into(),
+                kind: RsCheckKind::Semantic,
+                criteria: vec![
+                    "The implementation conforms to frozen requirements, L1 boundaries, and L2 interfaces without undocumented assumptions.".into(),
+                    "Executed tests cover positive witnesses, negative boundaries, and failure recovery within declared goal scope.".into(),
+                ],
+                checker: None,
+                agent_may_judge: true,
+                human_may_judge: true,
+                library: None,
+                review_policy: Some(v2_bidirectional_policy(true)),
+                semantic_executor: None,
+            },
+            syntactic_gate("goal_review"),
+            RsCheckpointSpec {
+                checkpoint_id: "goalPanelAccepted".into(),
+                stage_id: "goal_review".into(),
+                kind: RsCheckKind::Semantic,
+                criteria: vec![
+                    "All in-scope acceptance conditions in the frozen requirements and goal manifest are backed by revision-bound real evidence.".into(),
+                    "Verification reporting is honest with explicit deferred items, external oracle checks, and zero hidden regressions.".into(),
+                ],
+                checker: None,
+                agent_may_judge: true,
+                human_may_judge: true,
+                library: None,
+                review_policy: Some(panel_policy(3)),
+                semantic_executor: None,
+            },
+            RsCheckpointSpec {
+                checkpoint_id: "humanReleaseAccepted".into(),
+                stage_id: "goal_review".into(),
+                kind: RsCheckKind::Semantic,
+                criteria: vec![
+                    "Human owner reviewed one-way-door decisions, panel evidence, and residual risks and explicitly authorized release (or rejected/marked target_blocked).".into(),
+                ],
+                checker: None,
+                agent_may_judge: false,
+                human_may_judge: true,
+                library: None,
+                review_policy: Some(human_release_policy()),
+                semantic_executor: None,
+            },
+        ],
+        actions: vec![],
+        prompts: vec![],
     }
 }
 
@@ -525,12 +763,14 @@ fn build_syntactic_checkpoint_from_library(
         human_may_judge: false,
         library: Some(entry.checkpoint_id.clone()),
         review_policy: None,
+        semantic_executor: None,
     };
     Ok((spec, entry.inputs.clone()))
 }
 
-/// Apply `checks[]` and multi-syntactic `stage_checks[]` bindings to an
-/// unfrozen `dev-flow` plan. Returns per-stage unioned library inputs.
+/// Apply `checks[]`, multi-syntactic `stage_checks[]`, declarative `actions[]`,
+/// and controlled `prompts[]` bindings to an unfrozen `dev-flow` or `dev-flow-v2`
+/// plan. Returns per-stage unioned library inputs.
 pub fn apply_dev_flow_check_bindings(
     plan: &mut RsFlowPlan,
     config: &RsCheckBindingConfig,
@@ -542,7 +782,17 @@ pub fn apply_dev_flow_check_bindings(
             config.schema_version
         ));
     }
-    let valid_ids = all_default_checkpoint_ids();
+    let is_v2 = plan.plan_id == DEV_FLOW_V2_PLAN_ID;
+    let valid_stages: &[&str] = if is_v2 {
+        &DEV_FLOW_V2_STAGES
+    } else {
+        &DEV_FLOW_STAGES
+    };
+    let valid_ids: Vec<&str> = if is_v2 {
+        all_v2_default_checkpoint_ids().to_vec()
+    } else {
+        all_default_checkpoint_ids().to_vec()
+    };
     let mut seen_checks = HashSet::new();
     for binding in &config.checks {
         if !seen_checks.insert(binding.checkpoint_id.as_str()) {
@@ -577,7 +827,7 @@ pub fn apply_dev_flow_check_bindings(
 
     let mut seen_stages = HashSet::new();
     for sc in &config.stage_checks {
-        if !DEV_FLOW_STAGES.contains(&sc.stage_id.as_str()) {
+        if !valid_stages.contains(&sc.stage_id.as_str()) {
             return Err(format!("unknown stage_id in stage_checks: {}", sc.stage_id));
         }
         if !seen_stages.insert(sc.stage_id.as_str()) {
@@ -682,23 +932,42 @@ pub fn apply_dev_flow_check_bindings(
                     .iter_mut()
                     .find(|g| g.checkpoint_id == binding.checkpoint_id)
                     .ok_or_else(|| format!("missing checkpoint {}", binding.checkpoint_id))?;
-                let checker = gate.checker.as_mut().ok_or_else(|| {
-                    format!(
-                        "checkpoint {} is not a syntactic gate",
-                        binding.checkpoint_id
-                    )
-                })?;
-                checker.bundle = Some(crate::simple_flow::resources::project_bundle(
-                    command_uri,
-                    &binding.files,
-                    binding.python.as_deref(),
-                )?);
-                checker.command_uri = command_uri.to_owned();
-                checker.custom = Some(RsCustomChecker {
-                    runner: RsCustomRunner::Process,
-                    cli: None,
-                    model: None,
-                });
+                if gate.kind == RsCheckKind::Semantic {
+                    if !gate.agent_may_judge {
+                        return Err(format!(
+                            "checkpoint {} is human-only and cannot bind a semantic executor",
+                            binding.checkpoint_id
+                        ));
+                    }
+                    let bundle = crate::simple_flow::resources::project_bundle(
+                        command_uri,
+                        &binding.files,
+                        binding.python.as_deref(),
+                    )?;
+                    gate.semantic_executor = Some(RsSemanticExecutorSpec {
+                        executor_id: format!("sem_{}", binding.checkpoint_id),
+                        command_uri: command_uri.to_owned(),
+                        bundle: Some(bundle),
+                    });
+                } else {
+                    let checker = gate.checker.as_mut().ok_or_else(|| {
+                        format!(
+                            "checkpoint {} is not a syntactic gate",
+                            binding.checkpoint_id
+                        )
+                    })?;
+                    checker.bundle = Some(crate::simple_flow::resources::project_bundle(
+                        command_uri,
+                        &binding.files,
+                        binding.python.as_deref(),
+                    )?);
+                    checker.command_uri = command_uri.to_owned();
+                    checker.custom = Some(RsCustomChecker {
+                        runner: RsCustomRunner::Process,
+                        cli: None,
+                        model: None,
+                    });
+                }
             }
             RsCheckBindingMode::Library => {
                 let library = library.ok_or_else(|| {
@@ -771,6 +1040,41 @@ pub fn apply_dev_flow_check_bindings(
                     plan.checkpoints[gate_idx].criteria = entry.criteria.clone();
                     plan.checkpoints[gate_idx].agent_may_judge = judges.agent;
                     plan.checkpoints[gate_idx].human_may_judge = judges.human;
+                    if let Some(exec) = &entry.executor {
+                        if !judges.agent {
+                            return Err(format!(
+                                "checkpoint {library_id}: human-only semantic entry cannot bind an executor"
+                            ));
+                        }
+                        if exec.mode != RsCheckpointExecutorMode::Script {
+                            return Err(format!(
+                                "checkpoint {library_id}: semantic executor must use mode 'script'"
+                            ));
+                        }
+                        let cmd_uri = exec.command_uri.as_deref().ok_or_else(|| {
+                            format!(
+                                "checkpoint {library_id}: semantic script executor has no command_uri"
+                            )
+                        })?;
+                        if !valid_custom_command_uri(cmd_uri) {
+                            return Err(format!(
+                                "checkpoint {library_id}: semantic executor script does not exist: {cmd_uri}"
+                            ));
+                        }
+                        let bundle = crate::simple_flow::resources::project_bundle(
+                            cmd_uri,
+                            &exec.files,
+                            exec.python.as_deref(),
+                        )?;
+                        plan.checkpoints[gate_idx].semantic_executor =
+                            Some(RsSemanticExecutorSpec {
+                                executor_id: format!("sem_{}", entry.checkpoint_id),
+                                command_uri: cmd_uri.to_owned(),
+                                bundle: Some(bundle),
+                            });
+                    } else {
+                        plan.checkpoints[gate_idx].semantic_executor = None;
+                    }
                 } else {
                     let (new_gate, inputs) = build_syntactic_checkpoint_from_library(
                         binding.checkpoint_id.clone(),
@@ -858,6 +1162,92 @@ pub fn apply_dev_flow_check_bindings(
             sorted_inputs.sort();
             library_inputs.insert(sc.stage_id.clone(), sorted_inputs);
         }
+    }
+
+    // Apply declarative in-stage `actions[]` bindings.
+    if !config.actions.is_empty() {
+        let mut seen_actions = HashSet::new();
+        let mut specs = Vec::with_capacity(config.actions.len());
+        for action in &config.actions {
+            if !valid_library_id(&action.action_id) {
+                return Err(format!("invalid action_id: {}", action.action_id));
+            }
+            if !seen_actions.insert(action.action_id.as_str()) {
+                return Err(format!("duplicate action_id: {}", action.action_id));
+            }
+            if action.stages.is_empty() {
+                return Err(format!(
+                    "action {} must target at least one stage",
+                    action.action_id
+                ));
+            }
+            for s in &action.stages {
+                if !valid_stages.contains(&s.as_str()) {
+                    return Err(format!(
+                        "action {} names unknown stage: {s}",
+                        action.action_id
+                    ));
+                }
+            }
+            if action.description.trim().is_empty() {
+                return Err(format!(
+                    "action {} requires a non-empty description",
+                    action.action_id
+                ));
+            }
+            if !valid_custom_command_uri(&action.command_uri) {
+                return Err(format!(
+                    "action {}: command_uri must be an existing normalized .py file: {}",
+                    action.action_id, action.command_uri
+                ));
+            }
+            let bundle = crate::simple_flow::resources::project_bundle(
+                &action.command_uri,
+                &action.files,
+                action.python.as_deref(),
+            )?;
+            specs.push(RsStageActionSpec {
+                action_id: action.action_id.clone(),
+                stages: action.stages.clone(),
+                description: action.description.clone(),
+                command_uri: action.command_uri.clone(),
+                bundle: Some(bundle),
+                mutates_artifacts: action.mutates_artifacts,
+                auto_record_artifacts: action.auto_record_artifacts,
+            });
+        }
+        plan.actions = specs;
+    }
+
+    // Apply controlled `prompts[]` bindings and freeze their SHA-256 digests.
+    if !config.prompts.is_empty() {
+        let mut seen_prompts = HashSet::new();
+        let mut refs = Vec::with_capacity(config.prompts.len());
+        for p in &config.prompts {
+            if !valid_stages.contains(&p.stage_id.as_str()) {
+                return Err(format!("prompt names unknown stage: {}", p.stage_id));
+            }
+            if p.role.trim().is_empty() {
+                return Err(format!(
+                    "prompt for stage {} requires a non-empty role",
+                    p.stage_id
+                ));
+            }
+            if !seen_prompts.insert((p.stage_id.as_str(), p.role.as_str())) {
+                return Err(format!(
+                    "duplicate prompt binding for ({}, {})",
+                    p.stage_id, p.role
+                ));
+            }
+            let raw = crate::simple_flow::resources::read_project_file(&p.uri)?;
+            refs.push(RsPromptTemplateRef {
+                stage_id: p.stage_id.clone(),
+                role: p.role.clone(),
+                uri: p.uri.clone(),
+                sha256: sha256_bytes(&raw),
+            });
+        }
+        plan.prompts = refs;
     }
 
     Ok(library_inputs)
@@ -977,6 +1367,146 @@ pub fn validate_dev_flow_plan(plan: &RsFlowPlan) -> Result<(), RsPlanError> {
             _ => semantic_ids == fixed_semantic_checkpoint_ids(&stage.stage_id),
         };
         if syntactic_count == 0 || !semantic_ok {
+            return Err(RsPlanError::InvalidDesignedFlow);
+        }
+    }
+    if plan.checkpoints.len() != checkpoint_ids.len() {
+        return Err(RsPlanError::InvalidDesignedFlow);
+    }
+    Ok(())
+}
+
+fn v2_fixed_semantic_checkpoint_ids(stage_id: &str) -> &'static [&'static str] {
+    match stage_id {
+        "requirements" => &["reqSemanticAccepted"],
+        "arch_design" => &["archSemanticAccepted"],
+        "detail_design" => &["detailSemanticAccepted"],
+        "implement" => &[],
+        "rule_check" => &["ruleSemanticAccepted"],
+        "goal_review" => &["goalPanelAccepted", "humanReleaseAccepted"],
+        _ => &[],
+    }
+}
+
+/// Structural and blueprint conformance check for 6-stage `designedDevFlowV2`.
+pub fn validate_dev_flow_v2_plan(plan: &RsFlowPlan) -> Result<(), RsPlanError> {
+    if plan.plan_id != DEV_FLOW_V2_PLAN_ID {
+        return Err(RsPlanError::InvalidPlanFile);
+    }
+    if plan.initial_stage_id != DEV_FLOW_V2_STAGES[0]
+        || plan.stages.len() != DEV_FLOW_V2_STAGES.len()
+    {
+        return Err(RsPlanError::InvalidDesignedFlow);
+    }
+    let mut checker_ids = HashSet::new();
+    let mut checkpoint_ids = HashSet::new();
+    for (i, stage) in plan.stages.iter().enumerate() {
+        let expected_next: Vec<String> = if i + 1 == DEV_FLOW_V2_STAGES.len() {
+            vec![]
+        } else {
+            vec![DEV_FLOW_V2_STAGES[i + 1].to_owned()]
+        };
+        let reject_ok = match stage.stage_id.as_str() {
+            "requirements" | "implement" => stage.on_reject_stage_id.is_none(),
+            "arch_design" => matches!(
+                stage.on_reject_stage_id.as_deref(),
+                None | Some("requirements")
+            ),
+            "detail_design" => matches!(
+                stage.on_reject_stage_id.as_deref(),
+                None | Some("requirements" | "arch_design")
+            ),
+            "rule_check" | "goal_review" => matches!(
+                stage.on_reject_stage_id.as_deref(),
+                Some("requirements" | "arch_design" | "detail_design" | "implement")
+            ),
+            _ => false,
+        };
+        if stage.stage_id != DEV_FLOW_V2_STAGES[i]
+            || stage.next_stage_ids != expected_next
+            || stage.completes_flow != (i + 1 == DEV_FLOW_V2_STAGES.len())
+            || !reject_ok
+            || stage.exit_checkpoint_ids.is_empty()
+        {
+            return Err(RsPlanError::InvalidDesignedFlow);
+        }
+        let gates = plan.checkpoints_of(&stage.stage_id);
+        let gate_ids: Vec<&str> = gates.iter().map(|g| g.checkpoint_id.as_str()).collect();
+        let exit_ids: Vec<&str> = stage
+            .exit_checkpoint_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if gate_ids != exit_ids {
+            return Err(RsPlanError::InvalidDesignedFlow);
+        }
+        let mut syntactic_count = 0usize;
+        let mut saw_semantic = false;
+        let mut semantic_ids = Vec::new();
+        for gate in gates {
+            if !checkpoint_ids.insert(gate.checkpoint_id.as_str()) {
+                return Err(RsPlanError::InvalidDesignedFlow);
+            }
+            if gate.criteria.is_empty() || gate.criteria.iter().any(|c| c.trim().is_empty()) {
+                return Err(RsPlanError::MissingCriteria);
+            }
+            match gate.kind {
+                RsCheckKind::Syntactic => {
+                    if saw_semantic
+                        || gate.agent_may_judge
+                        || gate.human_may_judge
+                        || gate.review_policy.is_some()
+                        || gate.semantic_executor.is_some()
+                    {
+                        return Err(RsPlanError::InvalidDesignedFlow);
+                    }
+                    let checker = gate.checker.as_ref().ok_or(RsPlanError::InvalidChecker)?;
+                    if !checker_ids.insert(checker.checker_id.as_str())
+                        || !valid_relative_path(&checker.command_uri)
+                        || checker.rules.is_empty()
+                        || checker.establishes.is_empty()
+                    {
+                        return Err(RsPlanError::InvalidChecker);
+                    }
+                    let mut rule_ids = HashSet::new();
+                    if checker.rules.iter().any(|rule| {
+                        rule.rule_id.trim().is_empty()
+                            || rule.condition.trim().is_empty()
+                            || rule.reads.is_empty()
+                            || rule.reads.iter().any(|r| r.trim().is_empty())
+                            || !rule_ids.insert(rule.rule_id.as_str())
+                    }) {
+                        return Err(RsPlanError::InvalidChecker);
+                    }
+                    syntactic_count += 1;
+                }
+                RsCheckKind::Semantic => {
+                    saw_semantic = true;
+                    if gate.checker.is_some() {
+                        return Err(RsPlanError::SemanticSpecWithChecker);
+                    }
+                    if !(gate.agent_may_judge || gate.human_may_judge) {
+                        return Err(RsPlanError::NoPermittedJudge);
+                    }
+                    if gate.checkpoint_id == "humanReleaseAccepted"
+                        && (gate.agent_may_judge
+                            || !gate.human_may_judge
+                            || gate.semantic_executor.is_some())
+                    {
+                        return Err(RsPlanError::InvalidDesignedFlow);
+                    }
+                    if let Some(policy) = &gate.review_policy {
+                        if !policy.valid() {
+                            return Err(RsPlanError::InvalidDesignedFlow);
+                        }
+                    }
+                    semantic_ids.push(gate.checkpoint_id.as_str());
+                }
+            }
+        }
+        if syntactic_count == 0
+            || semantic_ids != v2_fixed_semantic_checkpoint_ids(&stage.stage_id)
+        {
             return Err(RsPlanError::InvalidDesignedFlow);
         }
     }

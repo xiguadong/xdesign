@@ -170,6 +170,9 @@ impl RsFlowRun {
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
+    pub fn set_judge(&mut self, judge: Box<dyn RsJudge>) {
+        self.judgment = judge;
+    }
 
     /// Writes the re-readable JSON snapshot used as each checker invocation's input.
     pub fn write_record(&self) -> Result<(), String> {
@@ -297,64 +300,90 @@ impl RsFlowRun {
     }
 
     pub fn upstream_design_drift(&self) -> Vec<String> {
-        if self.plan_id != "designedDevFlow" {
-            return vec![];
-        }
-        let stage = self.current().stage_id();
-        if !matches!(stage, "implement" | "rule_check" | "goal_review") {
-            return vec![];
-        }
-        let Some(design_visit) = self
-            .visits
-            .iter()
-            .enumerate()
-            .filter(|(idx, v)| {
-                *idx != self.current_visit
-                    && v.stage_id() == "design"
-                    && v.status() == RsStageStatus::Completed
-            })
-            .max_by_key(|(_, v)| v.visit_index())
-            .map(|(_, v)| v)
-        else {
-            return vec!["no completed upstream design visit found".into()];
+        let required_upstream: &[&str] = match (self.plan_id.as_str(), self.current().stage_id()) {
+            ("designedDevFlow", "implement" | "rule_check" | "goal_review") => &["design"],
+            ("designedDevFlowV2", "arch_design") => &["requirements"],
+            ("designedDevFlowV2", "detail_design") => &["requirements", "arch_design"],
+            ("designedDevFlowV2", "implement" | "rule_check" | "goal_review") => {
+                &["requirements", "arch_design", "detail_design"]
+            }
+            _ => return vec![],
         };
         let mut drift = Vec::new();
-        for artifact in design_visit.artifact_digests() {
-            match super::record::hash_artifact(&artifact.uri) {
-                Ok(actual) if actual.sha256 == artifact.sha256 => {}
-                Ok(actual) => drift.push(format!(
-                    "{} changed since design[{}] approval (expected {}, found {})",
-                    artifact.uri,
-                    design_visit.visit_index(),
-                    artifact.sha256,
-                    actual.sha256
-                )),
-                Err(err) => drift.push(format!(
-                    "{} missing or unreadable since design[{}] approval ({err})",
-                    artifact.uri,
-                    design_visit.visit_index()
-                )),
+        for &upstream_stage in required_upstream {
+            let Some(upstream_visit) = self
+                .visits
+                .iter()
+                .enumerate()
+                .filter(|(idx, v)| {
+                    *idx != self.current_visit
+                        && v.stage_id() == upstream_stage
+                        && v.status() == RsStageStatus::Completed
+                })
+                .max_by_key(|(_, v)| v.visit_index())
+                .map(|(_, v)| v)
+            else {
+                drift.push(format!("no completed upstream {upstream_stage} visit found"));
+                continue;
+            };
+            for artifact in upstream_visit.artifact_digests() {
+                match super::record::hash_artifact(&artifact.uri) {
+                    Ok(actual) if actual.sha256 == artifact.sha256 => {}
+                    Ok(actual) => drift.push(format!(
+                        "{} changed since {}[{}] approval (expected {}, found {})",
+                        artifact.uri,
+                        upstream_stage,
+                        upstream_visit.visit_index(),
+                        artifact.sha256,
+                        actual.sha256
+                    )),
+                    Err(err) => drift.push(format!(
+                        "{} missing or unreadable since {}[{}] approval ({err})",
+                        artifact.uri,
+                        upstream_stage,
+                        upstream_visit.visit_index()
+                    )),
+                }
             }
         }
         drift
     }
 
-    /// Returns true when a rolled-back `design` re-entry visit only needs
-    /// syntactic checks because an earlier `design` visit already passed full
-    /// review in this `designedDevFlow` run.
+    /// Returns true when a rolled-back design/requirements re-entry visit only
+    /// needs syntactic checks because an earlier visit of that same stage
+    /// already passed full review in this run AND its artifact snapshot has
+    /// not changed since that approved visit. Any edit requires semantic re-review.
     pub(crate) fn is_syntactic_only_design_reentry(
         plan: &RsFlowPlan,
         visits: &[RsStageVisit],
         visit: &RsStageVisit,
     ) -> bool {
-        plan.plan_id == "designedDevFlow"
-            && visit.stage_id() == "design"
-            && visit.returned_from().is_some()
-            && visits.iter().any(|v| {
-                v.stage_id() == "design"
+        let reentry_stage = match plan.plan_id.as_str() {
+            "designedDevFlow" => visit.stage_id() == "design",
+            "designedDevFlowV2" => matches!(
+                visit.stage_id(),
+                "requirements" | "arch_design" | "detail_design"
+            ),
+            _ => false,
+        };
+        if !reentry_stage || visit.returned_from().is_none() {
+            return false;
+        }
+        let Some(prev_visit) = visits
+            .iter()
+            .filter(|v| {
+                v.stage_id() == visit.stage_id()
                     && v.visit_index() < visit.visit_index()
                     && v.status() == RsStageStatus::Completed
             })
+            .max_by_key(|v| v.visit_index())
+        else {
+            return false;
+        };
+        if visit.artifact_digests().is_empty() {
+            return true;
+        }
+        visit.artifact_snapshot_digest() == prev_visit.artifact_snapshot_digest()
     }
 
     pub(crate) fn checkpoints_for_visit<'a>(
@@ -365,7 +394,25 @@ impl RsFlowRun {
         let all = plan.checkpoints_of(visit.stage_id());
         if Self::is_syntactic_only_design_reentry(plan, visits, visit) {
             all.into_iter()
-                .filter(|g| g.kind == RsCheckKind::Syntactic)
+                .filter(|g| {
+                    g.kind == RsCheckKind::Syntactic
+                        || visit.assessments().iter().any(|a| {
+                            a.checkpoint_id == g.checkpoint_id
+                                && a.evaluated_revision == visit.artifact_revision()
+                                && a.evaluated_snapshot_digest == visit.artifact_snapshot_digest()
+                                && a.judge_verdicts.iter().any(|v| {
+                                    v.authority == RsJudgeAuthority::Human
+                                        && v.outcome == RsCheckpointOutcome::Failed
+                                        && v.payload_schema.as_deref()
+                                            == Some("xdesign.human_signoff.v1")
+                                        && v.payload
+                                            .as_ref()
+                                            .and_then(|p| p.get("decision"))
+                                            .and_then(serde_json::Value::as_str)
+                                            == Some("target_blocked")
+                                })
+                        })
+                })
                 .collect()
         } else {
             all
@@ -381,14 +428,49 @@ impl RsFlowRun {
     }
 
     pub fn evaluate_gates(&mut self) -> Vec<RsAssessmentEntry> {
+        self.evaluate_filtered_gates(None)
+    }
+
+    pub fn evaluate_syntactic_gates(&mut self) -> Vec<RsAssessmentEntry> {
+        self.evaluate_filtered_gates(Some(RsCheckKind::Syntactic))
+    }
+
+    pub fn evaluate_semantic_gates(&mut self) -> Vec<RsAssessmentEntry> {
+        self.evaluate_filtered_gates(Some(RsCheckKind::Semantic))
+    }
+
+    fn evaluate_filtered_gates(&mut self, kind_filter: Option<RsCheckKind>) -> Vec<RsAssessmentEntry> {
         if self.status == RsFlowStatus::Completed {
             return vec![];
         }
-        let gates: Vec<_> = self
+        let mut gates: Vec<_> = self
             .active_checkpoints_for_current()
             .into_iter()
+            .filter(|g| kind_filter.is_none_or(|k| g.kind == k))
             .cloned()
             .collect();
+        if kind_filter != Some(RsCheckKind::Syntactic) {
+            let cur_visit = self.current();
+            let all_stage_gates = self.plan.checkpoints_of(cur_visit.stage_id());
+            for g in all_stage_gates {
+                if g.kind == RsCheckKind::Semantic
+                    && g.human_may_judge
+                    && !gates.iter().any(|e| e.checkpoint_id == g.checkpoint_id)
+                {
+                    if let Some(verdicts) =
+                        self.judgment
+                            .review_checkpoint(&g.checkpoint_id, &g.criteria, &[])
+                    {
+                        if verdicts
+                            .iter()
+                            .any(|v| v.authority == RsJudgeAuthority::Human)
+                        {
+                            gates.push(g.clone());
+                        }
+                    }
+                }
+            }
+        }
         let drift = self.upstream_design_drift();
         if !drift.is_empty() {
             let visit = self.current().clone();
@@ -632,81 +714,97 @@ impl RsFlowRun {
         }
 
         // Automatic rollback only when at least one required checkpoint is
-        // explicitly Failed at the current revision/snapshot AND the stage
-        // declares `on_reject_stage_id`. Never roll back on Unevaluated alone.
+        // explicitly Failed at the current revision/snapshot AND either the
+        // stage declares `on_reject_stage_id` or a failed verdict explicitly
+        // requests a strictly upstream `suggested_return_stage`.
+        // Human `target_blocked` adjudication halts automatic rollback and keeps
+        // the run explicitly blocked for human re-scoping.
         if plan_valid && artifacts_match {
             let stage = self.current().stage_id().to_owned();
-            if let Some(default_target) = self
+            let default_target = self
                 .plan
                 .stage(&stage)
-                .and_then(|s| s.on_reject_stage_id.clone())
-            {
-                let required = self.plan.checkpoints_of(&stage);
-                let visit = self.current();
-                let mut latest: HashMap<&str, &RsAssessmentEntry> = HashMap::new();
-                for a in visit.assessments() {
-                    latest.insert(a.checkpoint_id.as_str(), a);
-                }
-                let mut failed_ids = Vec::new();
-                let mut reasons = Vec::new();
-                let mut suggested_targets: Vec<String> = Vec::new();
-                for gate in required {
-                    if let Some(entry) = latest.get(gate.checkpoint_id.as_str()) {
-                        if entry.evaluated_revision == visit.artifact_revision()
-                            && entry.evaluated_snapshot_digest == visit.artifact_snapshot_digest()
-                            && entry.outcome == RsCheckpointOutcome::Failed
-                        {
-                            failed_ids.push(gate.checkpoint_id.clone());
-                            reasons.push(format!("{}: {}", gate.checkpoint_id, entry.rationale));
-                            let arbiter_failed: Vec<&str> = entry
-                                .judge_verdicts
-                                .iter()
-                                .filter(|jv| jv.arbiter && jv.outcome == RsCheckpointOutcome::Failed)
-                                .filter_map(|jv| jv.suggested_return_stage.as_deref())
-                                .collect();
-                            if !arbiter_failed.is_empty() {
-                                for s in arbiter_failed {
-                                    suggested_targets.push(s.to_owned());
-                                }
-                            } else {
-                                for jv in &entry.judge_verdicts {
-                                    if jv.outcome == RsCheckpointOutcome::Failed {
-                                        if let Some(suggested) = jv.suggested_return_stage.as_deref() {
-                                            suggested_targets.push(suggested.to_owned());
-                                        }
+                .and_then(|s| s.on_reject_stage_id.clone());
+            let required = self.plan.checkpoints_of(&stage);
+            let visit = self.current();
+            let mut latest: HashMap<&str, &RsAssessmentEntry> = HashMap::new();
+            for a in visit.assessments() {
+                latest.insert(a.checkpoint_id.as_str(), a);
+            }
+            let mut failed_ids = Vec::new();
+            let mut reasons = Vec::new();
+            let mut suggested_targets: Vec<String> = Vec::new();
+            let mut human_target_blocked = false;
+            for gate in required {
+                if let Some(entry) = latest.get(gate.checkpoint_id.as_str()) {
+                    if entry.evaluated_revision == visit.artifact_revision()
+                        && entry.evaluated_snapshot_digest == visit.artifact_snapshot_digest()
+                        && entry.outcome == RsCheckpointOutcome::Failed
+                    {
+                        failed_ids.push(gate.checkpoint_id.clone());
+                        reasons.push(format!("{}: {}", gate.checkpoint_id, entry.rationale));
+                        for jv in &entry.judge_verdicts {
+                            if jv.authority == RsJudgeAuthority::Human
+                                && jv.outcome == RsCheckpointOutcome::Failed
+                                && jv.payload_schema.as_deref() == Some("xdesign.human_signoff.v1")
+                                && jv
+                                    .payload
+                                    .as_ref()
+                                    .and_then(|p| p.get("decision"))
+                                    .and_then(|d| d.as_str())
+                                    == Some("target_blocked")
+                            {
+                                human_target_blocked = true;
+                            }
+                        }
+                        let arbiter_failed: Vec<&str> = entry
+                            .judge_verdicts
+                            .iter()
+                            .filter(|jv| jv.arbiter && jv.outcome == RsCheckpointOutcome::Failed)
+                            .filter_map(|jv| jv.suggested_return_stage.as_deref())
+                            .collect();
+                        if !arbiter_failed.is_empty() {
+                            for s in arbiter_failed {
+                                suggested_targets.push(s.to_owned());
+                            }
+                        } else {
+                            for jv in &entry.judge_verdicts {
+                                if jv.outcome == RsCheckpointOutcome::Failed {
+                                    if let Some(suggested) = jv.suggested_return_stage.as_deref() {
+                                        suggested_targets.push(suggested.to_owned());
                                     }
                                 }
                             }
                         }
                     }
                 }
-                if !failed_ids.is_empty() {
-                    let current_stage_pos = self
-                        .plan
-                        .stages
-                        .iter()
-                        .position(|s| s.stage_id == stage)
-                        .unwrap_or(0);
-                    let valid_suggested_positions: Vec<(usize, String)> = suggested_targets
-                        .into_iter()
-                        .filter_map(|t| {
-                            self.plan
-                                .stages
-                                .iter()
-                                .position(|s| s.stage_id == t)
-                                .filter(|&pos| pos < current_stage_pos)
-                                .map(|pos| (pos, t))
-                        })
-                        .collect();
-                    // Route to the earliest strictly-upstream stage requested by
-                    // failed verdicts (so `design` wins if any blocker requires
-                    // design changes, while pure implementation blockers return
-                    // directly to `implement`). Fall back to `default_target`.
-                    let target_stage = valid_suggested_positions
-                        .into_iter()
-                        .min_by_key(|(pos, _)| *pos)
-                        .map(|(_, id)| id)
-                        .unwrap_or(default_target);
+            }
+            if !failed_ids.is_empty() && !human_target_blocked {
+                let current_stage_pos = self
+                    .plan
+                    .stages
+                    .iter()
+                    .position(|s| s.stage_id == stage)
+                    .unwrap_or(0);
+                let valid_suggested_positions: Vec<(usize, String)> = suggested_targets
+                    .into_iter()
+                    .filter_map(|t| {
+                        self.plan
+                            .stages
+                            .iter()
+                            .position(|s| s.stage_id == t)
+                            .filter(|&pos| pos < current_stage_pos)
+                            .map(|pos| (pos, t))
+                    })
+                    .collect();
+                // Route to the earliest strictly-upstream stage requested by
+                // failed verdicts; fall back to `default_target` if declared.
+                if let Some(target_stage) = valid_suggested_positions
+                    .into_iter()
+                    .min_by_key(|(pos, _)| *pos)
+                    .map(|(_, id)| id)
+                    .or(default_target)
+                {
                     let old_visits = self.visits.clone();
                     let old_index = self.current_visit;
                     let old_status = self.status;

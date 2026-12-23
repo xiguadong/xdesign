@@ -50,13 +50,40 @@ pub enum RsCheckBindingMode {
     Omit,
 }
 
-/// Multi-syntactic stage binding for `dev-flow`.
+/// Multi-syntactic stage binding for `dev-flow` / `dev-flow-v2`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RsStageCheckBinding {
     pub stage_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_ids: Vec<String>,
+}
+
+/// Declarative in-stage action plugin binding accepted in `--checks FILE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsStageActionBinding {
+    pub action_id: String,
+    pub stages: Vec<String>,
+    pub description: String,
+    pub command_uri: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<String>,
+    #[serde(default)]
+    pub mutates_artifacts: bool,
+    #[serde(default)]
+    pub auto_record_artifacts: bool,
+}
+
+/// Controlled prompt template binding frozen at run initialization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsPromptBinding {
+    pub stage_id: String,
+    pub role: String,
+    pub uri: String,
 }
 
 /// The strict binding configuration accepted by `xdesign init --checks FILE`.
@@ -68,6 +95,10 @@ pub struct RsCheckBindingConfig {
     pub checks: Vec<RsCheckBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stage_checks: Vec<RsStageCheckBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<RsStageActionBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<RsPromptBinding>,
 }
 
 /// A project-relative `.py` file that may stand in for a covered checkpoint's
@@ -406,6 +437,7 @@ pub fn designed_simple_flow_plan() -> RsFlowPlan {
             human_may_judge: false,
             library: None,
             review_policy: None,
+            semantic_executor: None,
         }
     }
     fn checker(
@@ -470,8 +502,10 @@ pub fn designed_simple_flow_plan() -> RsFlowPlan {
             RsCheckpointSpec { checkpoint_id: "verificationAccepted".into(), stage_id: "verify".into(), kind: RsCheckKind::Semantic,
                 criteria: vec!["Verification evidence demonstrates that the implementation satisfies the requirements.".into(),
                     "The record and the evidence stand on their own: a reader can re-examine the judgment from them without re-asking.".into()],
-                checker: None, agent_may_judge: true, human_may_judge: true, library: None, review_policy: None },
+                checker: None, agent_may_judge: true, human_may_judge: true, library: None, review_policy: None, semantic_executor: None },
         ],
+        actions: vec![],
+        prompts: vec![],
     }
 }
 

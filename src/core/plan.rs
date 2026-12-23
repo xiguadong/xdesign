@@ -31,6 +31,8 @@ pub struct RsReviewPolicy {
     pub allow_lane_scaling: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_arbiter_tiebreak: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_payload_schema: Option<String>,
 }
 
 pub fn valid_route_lane(s: &str) -> bool {
@@ -48,6 +50,10 @@ impl RsReviewPolicy {
         self.min_judges >= 1
             && self.required_approvals >= 1
             && self.required_approvals <= self.min_judges
+            && self
+                .require_payload_schema
+                .as_deref()
+                .is_none_or(|s| !s.trim().is_empty() && s.len() <= 128)
     }
 }
 
@@ -124,6 +130,42 @@ pub struct RsCheckerSpec {
     pub custom: Option<RsCustomChecker>,
 }
 
+/// Frozen executor binding for an automated semantic review checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsSemanticExecutorSpec {
+    pub executor_id: String,
+    pub command_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<RsCheckerBundle>,
+}
+
+/// Declarative in-stage action plugin invoked through `xdesign act`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsStageActionSpec {
+    pub action_id: String,
+    pub stages: Vec<String>,
+    pub description: String,
+    pub command_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<RsCheckerBundle>,
+    #[serde(default)]
+    pub mutates_artifacts: bool,
+    #[serde(default)]
+    pub auto_record_artifacts: bool,
+}
+
+/// Frozen reference to a controlled prompt template bound to a stage and role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsPromptTemplateRef {
+    pub stage_id: String,
+    pub role: String,
+    pub uri: String,
+    pub sha256: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RsCheckpointSpec {
     pub checkpoint_id: String,
@@ -140,6 +182,8 @@ pub struct RsCheckpointSpec {
     pub library: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_policy: Option<RsReviewPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_executor: Option<RsSemanticExecutorSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +194,8 @@ pub struct RsFlowPlan {
     pub initial_stage_id: String,
     pub stages: Vec<RsStageSpec>,
     pub checkpoints: Vec<RsCheckpointSpec>,
+    pub actions: Vec<RsStageActionSpec>,
+    pub prompts: Vec<RsPromptTemplateRef>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -158,6 +204,10 @@ struct FrozenPlan {
     initial_stage_id: String,
     stages: Vec<RsStageSpec>,
     checkpoints: Vec<RsCheckpointSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<RsStageActionSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prompts: Vec<RsPromptTemplateRef>,
 }
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
@@ -208,6 +258,8 @@ impl RsFlowPlan {
             initial_stage_id: self.initial_stage_id.clone(),
             stages: self.stages.clone(),
             checkpoints: self.checkpoints.clone(),
+            actions: self.actions.clone(),
+            prompts: self.prompts.clone(),
         }
     }
 
@@ -274,6 +326,8 @@ impl RsFlowPlan {
             initial_stage_id: decoded.initial_stage_id,
             stages: decoded.stages,
             checkpoints: decoded.checkpoints,
+            actions: decoded.actions,
+            prompts: decoded.prompts,
         };
         plan.validate_bytes(Some(bytes))?;
         Ok(plan)
@@ -313,6 +367,7 @@ impl RsFlowPlan {
         }
         let mut gate_ids = HashSet::new();
         let mut checker_ids = HashSet::new();
+        let mut semantic_executor_ids = HashSet::new();
         for gate in &self.checkpoints {
             if !stage_ids.contains(gate.stage_id.as_str()) {
                 return Err(RsPlanError::UnknownStageReference);
@@ -332,6 +387,21 @@ impl RsFlowPlan {
                     return Err(RsPlanError::SemanticSpecWithChecker)
                 }
                 _ => (),
+            }
+            if let Some(sem_exec) = &gate.semantic_executor {
+                if gate.kind != RsCheckKind::Semantic
+                    || !gate.agent_may_judge
+                    || !valid_checker_id(&sem_exec.executor_id)
+                    || !semantic_executor_ids.insert(sem_exec.executor_id.as_str())
+                    || !valid_relative_path(&sem_exec.command_uri)
+                    || !sem_exec.command_uri.ends_with(".py")
+                    || sem_exec
+                        .bundle
+                        .as_ref()
+                        .is_some_and(|bundle| !bundle.valid())
+                {
+                    return Err(RsPlanError::InvalidChecker);
+                }
             }
             if gate.criteria.is_empty() || gate.criteria.iter().any(|s| s.trim().is_empty()) {
                 return Err(RsPlanError::MissingCriteria);
@@ -398,6 +468,31 @@ impl RsFlowPlan {
                 return Err(RsPlanError::InvalidDesignedFlow);
             }
         }
+        let mut action_ids = HashSet::new();
+        for action in &self.actions {
+            if !valid_library_id(&action.action_id)
+                || !action_ids.insert(action.action_id.as_str())
+                || action.stages.is_empty()
+                || action.stages.iter().any(|s| !stage_ids.contains(s.as_str()))
+                || action.description.trim().is_empty()
+                || !valid_relative_path(&action.command_uri)
+                || !action.command_uri.ends_with(".py")
+                || action.bundle.as_ref().is_some_and(|b| !b.valid())
+            {
+                return Err(RsPlanError::InvalidChecker);
+            }
+        }
+        let mut prompt_keys = HashSet::new();
+        for prompt in &self.prompts {
+            if !stage_ids.contains(prompt.stage_id.as_str())
+                || prompt.role.trim().is_empty()
+                || !prompt_keys.insert((prompt.stage_id.as_str(), prompt.role.as_str()))
+                || !valid_relative_path(&prompt.uri)
+                || !valid_digest(&prompt.sha256)
+            {
+                return Err(RsPlanError::InvalidDesignedFlow);
+            }
+        }
         if self.plan_id.trim().is_empty()
             || !valid_relative_path(&self.plan_uri)
             || !valid_digest(&self.plan_sha256)
@@ -441,6 +536,21 @@ impl RsFlowPlan {
         self.checkpoints
             .iter()
             .filter(|c| c.stage_id == stage_id)
+            .collect()
+    }
+    pub fn actions_for_stage(&self, stage_id: &str) -> Vec<&RsStageActionSpec> {
+        self.actions
+            .iter()
+            .filter(|a| a.stages.iter().any(|s| s == stage_id))
+            .collect()
+    }
+    pub fn action(&self, action_id: &str) -> Option<&RsStageActionSpec> {
+        self.actions.iter().find(|a| a.action_id == action_id)
+    }
+    pub fn prompts_for_stage(&self, stage_id: &str) -> Vec<&RsPromptTemplateRef> {
+        self.prompts
+            .iter()
+            .filter(|p| p.stage_id == stage_id)
             .collect()
     }
 }

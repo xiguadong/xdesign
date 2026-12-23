@@ -13,6 +13,7 @@ pub fn wish_verify_flow_plan() -> RsFlowPlan {
             human_may_judge: true,
             library: None,
             review_policy: None,
+            semantic_executor: None,
         }
     }
     RsFlowPlan {
@@ -32,6 +33,8 @@ pub fn wish_verify_flow_plan() -> RsFlowPlan {
                 "Diagrams carry the explanation where a diagram is clearer than prose, no statement goes beyond what the evidence supports, and nothing is added that the requester did not ask for.",
             ]),
         ],
+        actions: vec![],
+        prompts: vec![],
     }
 }
 

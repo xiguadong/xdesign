@@ -55,10 +55,17 @@ pub fn dispatch_at(root: &Path, args: &[String]) -> Result<Value, RsCheckpointEr
     {
         ["list"] => list_reply(root),
         ["show", checkpoint_id] => show_reply(root, checkpoint_id),
-        ["save", "--request", request_uri] => {
+        ["save", "--request", request_uri]
+        | ["save", "--request", request_uri, "--store-root", _]
+        | ["save", "--store-root", _, "--request", request_uri] => {
+            let store_root_override = args
+                .windows(2)
+                .find(|w| w[0] == "--store-root")
+                .map(|w| Path::new(w[1].as_str()));
             let request = read_request(root, request_uri)?;
             let checkpoint_id = request.checkpoint_id.clone();
-            let store_root = crate::storage::cli::resolve_store_root(root, None, false).ok();
+            let store_root =
+                crate::storage::cli::resolve_store_root(root, store_root_override, false).ok();
             let payload_bytes = serde_json::to_vec(&json!({
                 "checkpoint_id": checkpoint_id,
                 "request_uri": request_uri,

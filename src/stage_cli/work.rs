@@ -64,6 +64,20 @@ fn templates(flow: &str) -> Result<Vec<StageWork>, String> {
             stage("goal_review", "Review goal achievement and obtain human release approval.",
                 "Verify full evidence chain, pass the 4/4 independent goal panel, and obtain human release sign-off; any explicit failure returns to design.", "dev-flow:artifacts"),
         ]),
+        "dev-flow-v2" => Ok(vec![
+            stage("requirements", "Decompose the goal into verifiable requirements, glossary terms, and external acceptance vectors.",
+                "Run stage actions (e.g. `xdesign act <wish> req`) to validate structured requirements, oracles, and independent vectors; pass syntactic checks and bidirectional review to freeze baseline R.", "dev-flow:artifacts"),
+            stage("arch_design", "Define L1 module boundaries, unidirectional dependencies, and requirement allocation.",
+                "Run stage actions (e.g. `xdesign act <wish> trace`) to record L1 architecture and traceability against frozen requirements R; pass syntactic checks and L1 bidirectional review.", "dev-flow:artifacts"),
+            stage("detail_design", "Produce L2 interfaces, invariants, and executable behavior specifications.",
+                "Run stage actions (e.g. `xdesign act <wish> gen-design`) to generate and verify interfaces, models, and decision specs; pass syntactic checks and L2 bidirectional review.", "dev-flow:artifacts"),
+            stage("implement", "Implement the frozen L2 design without drifting upstream baselines.",
+                "Implement against frozen interfaces and run stage actions (e.g. `xdesign act <wish> emit`) for projection, build, and tests; pass upstream freeze checks.", "dev-flow:artifacts"),
+            stage("rule_check", "Verify deterministic rules, formal checks, and implementation fidelity.",
+                "Run full syntactic rules and dynamic semantic review; explicit failures route back to the owning upstream stage.", "dev-flow:artifacts"),
+            stage("goal_review", "Verify full delivery evidence, pass 3/3 goal panel, and obtain human sign-off.",
+                "Run `xdesign check`, confirm readiness with `xdesign verify`, and obtain human decision via `xdesign signoff`.", "dev-flow:artifacts"),
+        ]),
         _ => Err(format!("unsupported flow: {flow}")),
     }
 }

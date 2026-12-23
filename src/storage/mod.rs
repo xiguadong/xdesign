@@ -237,6 +237,22 @@ pub struct RsStore {
     pub(crate) lease: Option<std::sync::Arc<access::AccessLease>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RsStoreLoadReport {
+    pub source_root: PathBuf,
+    pub destination_root: PathBuf,
+    pub source_store_id: String,
+    pub destination_store_id: String,
+    pub auth_stripped: bool,
+    pub item_count: u64,
+    pub revision_count: u64,
+    pub blob_count: u64,
+    pub operation_count: u64,
+    pub pending_operation_count: u64,
+    pub skipped_auth_items: u64,
+    pub skipped_auth_revisions: u64,
+}
+
 #[derive(Serialize)]
 pub(crate) struct RsStoreInfo {
     pub store_id: String,
@@ -265,6 +281,14 @@ impl RsStore {
         let result = db::open(root);
         lease.verify()?;
         result
+    }
+
+    pub fn load_from(
+        dest_root: &Path,
+        source_root: &Path,
+        strip_auth: bool,
+    ) -> Result<RsStoreLoadReport, RsStoreError> {
+        ops::load_from(dest_root, source_root, strip_auth)
     }
 
     pub fn store_id(&self) -> &str {

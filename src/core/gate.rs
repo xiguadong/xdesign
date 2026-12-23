@@ -1,7 +1,7 @@
 use super::{
     plan::{valid_relative_path, valid_route_lane, RsCheckpointSpec, RsCustomRunner, RsReviewPolicy},
     ports::{RsCheckCommand, RsJudge},
-    record::{RsAssessmentEntry, RsJudgeVerdict, RsStageVisit},
+    record::{RsAssessmentEntry, RsJudgeVerdict, RsStageVisit, MAX_VERDICT_PAYLOAD_BYTES},
     status::{RsCheckKind, RsCheckpointOutcome, RsGateError, RsJudgeAuthority},
 };
 use std::{
@@ -39,7 +39,13 @@ fn permitted_authority(spec: &RsCheckpointSpec, authority: RsJudgeAuthority) -> 
 
 fn collect_upstream_authors(all_visits: &[RsStageVisit]) -> Vec<String> {
     let mut authors = Vec::new();
-    for stage in ["design", "implement"] {
+    for stage in [
+        "requirements",
+        "arch_design",
+        "detail_design",
+        "design",
+        "implement",
+    ] {
         if let Some(visit) = all_visits
             .iter()
             .filter(|v| v.stage_id() == stage)
@@ -91,6 +97,31 @@ fn validate_and_derive_verdict(
     }
     if let Some(lane) = verdict.route_lane.as_deref() {
         if !valid_route_lane(lane) {
+            return Err(RsGateError::JudgmentRefused);
+        }
+    }
+    if let Some(schema) = verdict.payload_schema.as_deref() {
+        if schema.trim().is_empty() || schema.len() > 128 {
+            return Err(RsGateError::JudgmentRefused);
+        }
+    }
+    if let Some(payload) = &verdict.payload {
+        if verdict
+            .payload_schema
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(RsGateError::JudgmentRefused);
+        }
+        let encoded = serde_json::to_vec(payload).map_err(|_| RsGateError::JudgmentRefused)?;
+        if encoded.len() > MAX_VERDICT_PAYLOAD_BYTES {
+            return Err(RsGateError::JudgmentRefused);
+        }
+    }
+    if let Some(expected_schema) = policy.require_payload_schema.as_deref() {
+        if verdict.payload_schema.as_deref() != Some(expected_schema)
+            || !verdict.payload.as_ref().is_some_and(serde_json::Value::is_object)
+        {
             return Err(RsGateError::JudgmentRefused);
         }
     }
@@ -291,6 +322,7 @@ pub fn evaluate_checkpoint_with_visits(
                 enforce_goal_scope: false,
                 allow_lane_scaling: false,
                 allow_arbiter_tiebreak: false,
+                require_payload_schema: None,
             });
             let snapshot_digest = visit.artifact_snapshot_digest();
             let incoming = match routed {
@@ -315,6 +347,8 @@ pub fn evaluate_checkpoint_with_visits(
                             route_lane: None,
                             suggested_return_stage: None,
                             arbiter: false,
+                            payload_schema: None,
+                            payload: None,
                         }]
                     }
                 }
@@ -371,16 +405,34 @@ pub fn evaluate_checkpoint_with_visits(
             let default_authority = default_semantic_authority(spec);
 
             // Independent Arbiter binding adjudication: permitted only on agent-judgeable
-            // checkpoints whose policy enables `allow_arbiter_tiebreak`. All verdicts
-            // (including any overruled minority failure) remain recorded in `judge_verdicts`.
+            // checkpoints whose policy enables `allow_arbiter_tiebreak`. A Passed arbiter
+            // ruling is restricted to genuine reviewer split tie-breaks (both passed and
+            // failed non-arbiter verdicts present) or rework convergence (visit_index >= 2
+            // without a unanimous fresh rejection), preventing a single arbiter from
+            // overriding unanimous non-arbiter rejection or bypassing initial reviewers.
             let arbiters: Vec<&RsJudgeVerdict> = merged.iter().filter(|v| v.arbiter).collect();
             if policy.allow_arbiter_tiebreak && spec.agent_may_judge && !arbiters.is_empty() {
                 if arbiters.len() > 1 {
                     return Err(RsGateError::JudgmentRefused);
                 }
                 let arbiter = arbiters[0];
+                let non_arbiters: Vec<&RsJudgeVerdict> = merged.iter().filter(|v| !v.arbiter).collect();
+                let non_arbiter_passed = non_arbiters
+                    .iter()
+                    .filter(|v| v.outcome == RsCheckpointOutcome::Passed)
+                    .count();
+                let non_arbiter_failed = non_arbiters
+                    .iter()
+                    .filter(|v| v.outcome == RsCheckpointOutcome::Failed)
+                    .count();
                 match arbiter.outcome {
                     RsCheckpointOutcome::Passed => {
+                        let is_split_tiebreak = non_arbiter_passed > 0 && non_arbiter_failed > 0;
+                        let is_rework_convergence =
+                            non_arbiter_failed == 0 && visit.visit_index() >= 2;
+                        if !is_split_tiebreak && !is_rework_convergence {
+                            return Err(RsGateError::JudgmentRefused);
+                        }
                         if visit.artifact_digests().is_empty()
                             || evidence.is_empty()
                             || evidence

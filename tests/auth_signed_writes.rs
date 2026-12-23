@@ -23,28 +23,42 @@ fn temp_dir(label: &str) -> PathBuf {
     base
 }
 
-fn run_cli(
+fn run_cli_with_env(
     cwd: &Path,
     identity_dir: &Path,
     targets_file: &Path,
+    enforce_signatures: bool,
     args: &[&str],
 ) -> (i32, String, String) {
-    let output = Command::new(xdesign_bin())
-        .args(args)
+    let mut cmd = Command::new(xdesign_bin());
+    cmd.args(args)
         .current_dir(cwd)
         .env("XDESIGN_IDENTITY_DIR", identity_dir)
         .env("XDESIGN_TARGETS_FILE", targets_file)
         .env_remove("XDESIGN_STORE_ROOT")
         .env_remove("XDESIGN_REMOTE")
         .env_remove("XDESIGN_TARGET")
-        .env_remove("XDESIGN_IDENTITY_KEY")
-        .output()
-        .expect("spawn xdesign");
+        .env_remove("XDESIGN_IDENTITY_KEY");
+    if enforce_signatures {
+        cmd.env("XDESIGN_ENFORCE_SIGNATURES", "1");
+    } else {
+        cmd.env_remove("XDESIGN_ENFORCE_SIGNATURES");
+    }
+    let output = cmd.output().expect("spawn xdesign");
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).to_string(),
         String::from_utf8_lossy(&output.stderr).to_string(),
     )
+}
+
+fn run_cli(
+    cwd: &Path,
+    identity_dir: &Path,
+    targets_file: &Path,
+    args: &[&str],
+) -> (i32, String, String) {
+    run_cli_with_env(cwd, identity_dir, targets_file, true, args)
 }
 
 fn parse_json(raw: &str) -> Value {
@@ -63,18 +77,31 @@ impl Drop for WebGuard {
     }
 }
 
-fn spawn_web(project_root: &Path) -> WebGuard {
-    let mut child = Command::new(xdesign_bin())
-        .args([
-            "web",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--project-root",
-            project_root.to_str().unwrap(),
-        ])
-        .env_remove("XDESIGN_STORE_ROOT")
+fn spawn_web_with_opts(
+    project_root: &Path,
+    store_root: Option<&Path>,
+    enforce_signatures: bool,
+) -> WebGuard {
+    let mut cmd = Command::new(xdesign_bin());
+    cmd.args([
+        "web",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--project-root",
+        project_root.to_str().unwrap(),
+    ]);
+    if let Some(sr) = store_root {
+        cmd.args(["--store-root", sr.to_str().unwrap()]);
+    }
+    cmd.env_remove("XDESIGN_STORE_ROOT");
+    if enforce_signatures {
+        cmd.env("XDESIGN_ENFORCE_SIGNATURES", "1");
+    } else {
+        cmd.env_remove("XDESIGN_ENFORCE_SIGNATURES");
+    }
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -89,6 +116,10 @@ fn spawn_web(project_root: &Path) -> WebGuard {
         .unwrap_or_else(|| panic!("unexpected web startup line: {line}"))
         .to_owned();
     WebGuard { child, url }
+}
+
+fn spawn_web(project_root: &Path) -> WebGuard {
+    spawn_web_with_opts(project_root, None, true)
 }
 
 fn raw_http_post(url: &str, path: &str, body: &[u8], sig_header: Option<&str>) -> (u16, Value) {
@@ -743,5 +774,427 @@ fn remote_checkpoint_save_and_multi_identity_target_management() {
         .any(|e| e["action"] == "checkpoint.save" && e["target"] == "signed_team_gate"));
 
     drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unsigned_writes_allowed_by_default_and_project_auth_disable_preserves_audit() {
+    let root = temp_dir("unsigned-default");
+    let project = root.join("project");
+    fs::create_dir_all(project.join("mbse/wishes")).unwrap();
+    let owner_dir = root.join("id-owner");
+    let no_id_dir = root.join("nonexistent-id");
+    let targets = root.join("targets.json");
+
+    // Initialize an owner key and bootstrap auth-registry (recorded as signed_required).
+    let (c, out_owner, e) = run_cli_with_env(
+        &project,
+        &owner_dir,
+        &targets,
+        false,
+        &["identity", "init", "--handle", "owner", "--name", "Owner"],
+    );
+    assert_eq!(c, 0, "owner init failed: {e}");
+    let owner_reg = parse_json(&out_owner)["data"]["identity"]["registration_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (c, boot_out, e) = run_cli_with_env(
+        &project,
+        &owner_dir,
+        &targets,
+        false,
+        &["project", "auth", "init", "--owner", &owner_reg],
+    );
+    assert_eq!(c, 0, "auth init failed: {e}");
+    let boot_json = parse_json(&boot_out);
+    assert_eq!(boot_json["data"]["status"]["auth_mode"], "local_unsigned");
+    assert_eq!(
+        boot_json["data"]["status"]["recorded_auth_mode"],
+        "signed_required"
+    );
+    assert_eq!(boot_json["data"]["status"]["signature_enforcement"], false);
+
+    // Direct local CLI write succeeds with NO identity directory even while recorded_auth_mode is signed_required.
+    let wish_file = project.join("mbse/wishes/wish-unsigned-01.sysml");
+    fs::write(
+        &wish_file,
+        "package UnsignedWish {\n  doc /* Unsigned local wish */\n}\n",
+    )
+    .unwrap();
+    let (c, init_out, e) = run_cli_with_env(
+        &project,
+        &no_id_dir,
+        &targets,
+        false,
+        &["init", "wish-unsigned-01", "--flow", "wish-verify"],
+    );
+    assert_eq!(c, 0, "default unsigned local init must succeed: {e}\n{init_out}");
+    assert_eq!(parse_json(&init_out)["wish_id"], "wish-unsigned-01");
+
+    // Web server accepts unsigned POST writes by default.
+    let server = spawn_web_with_opts(&project, None, false);
+    let unsigned_body = serde_json::to_vec(&json!({
+        "wish_id": "wish-unsigned-web",
+        "title": "Unsigned web wish",
+        "flow_id": "wish-verify"
+    }))
+    .unwrap();
+    let (st, resp) = raw_http_post(&server.url, "/api/wishes", &unsigned_body, None);
+    assert_eq!(st, 200, "default unsigned web POST must succeed: {resp}");
+    assert_eq!(resp["data"]["wish_id"], "wish-unsigned-web");
+
+    // Remote CLI init also works without an identity directory when server is unsigned.
+    let (c, rem_out, e) = run_cli_with_env(
+        &root,
+        &no_id_dir,
+        &targets,
+        false,
+        &[
+            "init",
+            "wish-unsigned-remote",
+            "--flow",
+            "wish-verify",
+            "--title",
+            "Unsigned remote wish",
+            "--remote",
+            &server.url,
+        ],
+    );
+    assert_eq!(c, 0, "default unsigned remote init must succeed: {e}\n{rem_out}");
+    drop(server);
+
+    // `project auth disable` explicitly transitions recorded_auth_mode to local_unsigned
+    // while keeping the historical audit chain verified.
+    let (c, dis_out, e) = run_cli_with_env(
+        &project,
+        &no_id_dir,
+        &targets,
+        false,
+        &[
+            "project",
+            "auth",
+            "disable",
+            "--reason",
+            "Disable signature enforcement for local iteration",
+        ],
+    );
+    assert_eq!(c, 0, "project auth disable failed: {e}\n{dis_out}");
+    let dis_json = parse_json(&dis_out);
+    assert_eq!(dis_json["data"]["status"]["auth_mode"], "local_unsigned");
+    assert_eq!(
+        dis_json["data"]["status"]["recorded_auth_mode"],
+        "local_unsigned"
+    );
+
+    // Even with XDESIGN_ENFORCE_SIGNATURES=1, a disabled store stays unsigned.
+    let wish_file_2 = project.join("mbse/wishes/wish-after-disable.sysml");
+    fs::write(
+        &wish_file_2,
+        "package AfterDisable {\n  doc /* Wish after auth disable */\n}\n",
+    )
+    .unwrap();
+    let (c, after_out, e) = run_cli_with_env(
+        &project,
+        &no_id_dir,
+        &targets,
+        true,
+        &["init", "wish-after-disable", "--flow", "wish-verify"],
+    );
+    assert_eq!(c, 0, "disabled store must stay unsigned even under enforce mode: {e}\n{after_out}");
+
+    // Historical audit chain and store doctor remain 100% clean.
+    let (c, audit_out, e) =
+        run_cli_with_env(&project, &no_id_dir, &targets, false, &["audit", "verify"]);
+    assert_eq!(c, 0, "audit verify failed after auth disable: {e}\n{audit_out}");
+    assert_eq!(parse_json(&audit_out)["data"]["verified"], true);
+
+    let (c, doc_out, e) = run_cli_with_env(
+        &project,
+        &no_id_dir,
+        &targets,
+        false,
+        &["store", "doctor", "--verify"],
+    );
+    assert_eq!(c, 0, "store doctor failed: {e}\n{doc_out}");
+    assert_eq!(
+        parse_json(&doc_out)["data"]["report"]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(src).unwrap().permissions().mode() & 0o7777;
+        fs::set_permissions(dst, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path).unwrap();
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o7777;
+                fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn load_copied_and_alternate_unsigned_store_end_to_end() {
+    let root = temp_dir("load-unsigned-store");
+    let project = root.join("project");
+    fs::create_dir_all(project.join("mbse/wishes")).unwrap();
+    let owner_dir = root.join("id-owner");
+    let no_id_dir = root.join("no-id");
+    let targets = root.join("targets.json");
+
+    // 1. Seed an original signed store with one wish and auth items.
+    let (c, out_owner, e) = run_cli_with_env(
+        &project,
+        &owner_dir,
+        &targets,
+        true,
+        &["identity", "init", "--handle", "owner", "--name", "Owner"],
+    );
+    assert_eq!(c, 0, "{e}");
+    let owner_reg = parse_json(&out_owner)["data"]["identity"]["registration_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (c, _, e) = run_cli_with_env(
+        &project,
+        &owner_dir,
+        &targets,
+        true,
+        &["project", "auth", "init", "--owner", &owner_reg],
+    );
+    assert_eq!(c, 0, "{e}");
+    let wish_file = project.join("mbse/wishes/wish-seed-01.sysml");
+    fs::write(
+        &wish_file,
+        "package SeedWish {\n  doc /* Seed wish for store load test */\n}\n",
+    )
+    .unwrap();
+    let (c, _, e) = run_cli_with_env(
+        &project,
+        &owner_dir,
+        &targets,
+        true,
+        &["init", "wish-seed-01", "--flow", "wish-verify"],
+    );
+    assert_eq!(c, 0, "seed init failed: {e}");
+
+    // 2. Copy the .xdesign directory to a new path (new directory & database inodes).
+    let copied_store = root.join("copied-store/.xdesign");
+    copy_dir_recursive(&project.join(".xdesign"), &copied_store);
+
+    // Direct `store info`, `store doctor --verify`, and `--store-root` CLI work on the copy!
+    let (c, info_out, e) = run_cli_with_env(
+        &project,
+        &no_id_dir,
+        &targets,
+        false,
+        &["store", "info", "--root", copied_store.to_str().unwrap()],
+    );
+    assert_eq!(c, 0, "store info on copied store must succeed: {e}\n{info_out}");
+    let (c, doc_out, e) = run_cli_with_env(
+        &project,
+        &no_id_dir,
+        &targets,
+        false,
+        &[
+            "store",
+            "doctor",
+            "--verify",
+            "--root",
+            copied_store.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c, 0, "store doctor on copied store must succeed: {e}\n{doc_out}");
+    assert_eq!(
+        parse_json(&doc_out)["data"]["report"]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 3. Load from the copied store into a brand-new clean unsigned store (`store load --from`),
+    // stripping auth-registry and auth-audit by default.
+    let project_b = root.join("project-b");
+    fs::create_dir_all(project_b.join("mbse/wishes")).unwrap();
+    let loaded_unsigned = project_b.join("alt-unsigned/.xdesign");
+    fs::create_dir_all(loaded_unsigned.parent().unwrap()).unwrap();
+    let (c, load_out, e) = run_cli_with_env(
+        &project_b,
+        &no_id_dir,
+        &targets,
+        false,
+        &[
+            "store",
+            "load",
+            "--from",
+            copied_store.to_str().unwrap(),
+            "--root",
+            loaded_unsigned.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c, 0, "store load failed: {e}\n{load_out}");
+    let load_json = parse_json(&load_out);
+    assert_eq!(load_json["data"]["auth_stripped"], true);
+    assert_eq!(load_json["data"]["skipped_auth_items"], 2);
+    assert_eq!(load_json["data"]["item_count"], 1);
+
+    // Loaded unsigned store passes `store doctor --verify` and reports clean `local_unsigned`.
+    let (c, doc_loaded, e) = run_cli_with_env(
+        &project_b,
+        &no_id_dir,
+        &targets,
+        false,
+        &[
+            "store",
+            "doctor",
+            "--verify",
+            "--root",
+            loaded_unsigned.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c, 0, "doctor on loaded store failed: {e}\n{doc_loaded}");
+    assert_eq!(
+        parse_json(&doc_loaded)["data"]["report"]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let (c, auth_st, e) = run_cli_with_env(
+        &project_b,
+        &no_id_dir,
+        &targets,
+        true,
+        &[
+            "project",
+            "auth",
+            "status",
+            "--store-root",
+            loaded_unsigned.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c, 0, "{e}");
+    let st_json = parse_json(&auth_st);
+    assert_eq!(st_json["data"]["auth_mode"], "local_unsigned");
+    assert_eq!(st_json["data"]["recorded_auth_mode"], "local_unsigned");
+    assert_eq!(st_json["data"]["registry_revision"], 0);
+    assert_eq!(st_json["data"]["audit_count"], 0);
+
+    // Stage CLI (`next` and `init`) works directly against `--store-root <loaded_unsigned>`.
+    let (c, next_out, e) = run_cli_with_env(
+        &project_b,
+        &no_id_dir,
+        &targets,
+        false,
+        &[
+            "next",
+            "wish-seed-01",
+            "--store-root",
+            loaded_unsigned.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c, 0, "next with --store-root failed: {e}\n{next_out}");
+    assert_eq!(parse_json(&next_out)["wish_id"], "wish-seed-01");
+
+    let new_wish = project_b.join("mbse/wishes/wish-alt-02.sysml");
+    fs::write(
+        &new_wish,
+        "package AltWish {\n  doc /* New wish in alternate unsigned store */\n}\n",
+    )
+    .unwrap();
+    let (c, init_alt, e) = run_cli_with_env(
+        &project_b,
+        &no_id_dir,
+        &targets,
+        false,
+        &[
+            "init",
+            "wish-alt-02",
+            "--flow",
+            "wish-verify",
+            "--store-root",
+            loaded_unsigned.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c, 0, "init with --store-root failed: {e}\n{init_alt}");
+    assert_eq!(parse_json(&init_alt)["wish_id"], "wish-alt-02");
+
+    // `xdesign web --store-root <loaded_unsigned>` serves the loaded unsigned store cleanly.
+    let server = spawn_web_with_opts(&project_b, Some(&loaded_unsigned), false);
+    let wishes = xdesign::auth::client::get_json(&server.url, "/api/wishes").unwrap();
+    let wish_ids: Vec<&str> = wishes["wishes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["wish_id"].as_str())
+        .collect();
+    assert!(wish_ids.contains(&"wish-seed-01"));
+    assert!(wish_ids.contains(&"wish-alt-02"));
+    drop(server);
+
+    // 4. `store load --keep-auth` preserves store_id, auth-registry, and verifiable audit chain.
+    let loaded_keep_auth = root.join("loaded-keep-auth/.xdesign");
+    fs::create_dir_all(loaded_keep_auth.parent().unwrap()).unwrap();
+    let (c, keep_out, e) = run_cli_with_env(
+        &project_b,
+        &no_id_dir,
+        &targets,
+        false,
+        &[
+            "store",
+            "load",
+            "--from",
+            copied_store.to_str().unwrap(),
+            "--root",
+            loaded_keep_auth.to_str().unwrap(),
+            "--keep-auth",
+        ],
+    );
+    assert_eq!(c, 0, "store load --keep-auth failed: {e}\n{keep_out}");
+    let keep_json = parse_json(&keep_out);
+    assert_eq!(keep_json["data"]["auth_stripped"], false);
+    assert_eq!(
+        keep_json["data"]["destination_store_id"],
+        keep_json["data"]["source_store_id"]
+    );
+    let (c, verify_keep, e) = run_cli_with_env(
+        &project_b,
+        &no_id_dir,
+        &targets,
+        false,
+        &[
+            "audit",
+            "verify",
+            "--store-root",
+            loaded_keep_auth.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c, 0, "audit verify on --keep-auth store failed: {e}\n{verify_keep}");
+    assert_eq!(parse_json(&verify_keep)["data"]["verified"], true);
+
     let _ = fs::remove_dir_all(&root);
 }

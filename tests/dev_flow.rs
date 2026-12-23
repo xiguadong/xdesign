@@ -53,6 +53,8 @@ fn verdict(
         route_lane: None,
         suggested_return_stage: None,
         arbiter: false,
+        payload_schema: None,
+        payload: None,
     }
 }
 
@@ -247,6 +249,7 @@ fn dev_flow_plan_validation_rejects_self_loop_and_invalid_review_policy() {
         enforce_goal_scope: false,
         allow_lane_scaling: false,
         allow_arbiter_tiebreak: false,
+        require_payload_schema: None,
     });
     assert_eq!(
         syn_policy.freeze(format!("{dir}/syn_policy.json")),
@@ -263,6 +266,7 @@ fn dev_flow_plan_validation_rejects_self_loop_and_invalid_review_policy() {
         enforce_goal_scope: true,
         allow_lane_scaling: false,
         allow_arbiter_tiebreak: false,
+        require_payload_schema: None,
     });
     assert_eq!(
         bad_quorum.freeze(format!("{dir}/bad_quorum.json")),
@@ -555,6 +559,62 @@ fn design_reentry_after_rollback_requires_syntactic_only() {
     assert_eq!(run.advance(), RsAdvanceOutcome::EnterNextStage);
     assert_eq!(run.current().stage_id(), "implement");
     assert_eq!(run.current().visit_index(), 1);
+}
+
+#[test]
+fn design_reentry_with_modified_design_requires_semantic_review() {
+    let dir = test_dir("design-reentry-modified");
+    let wish = format!("{dir}/wish.sysml");
+    let record = format!("{dir}/run.json");
+    fs::write(&wish, "package DevWish {}\n").unwrap();
+    let mut plan = designed_dev_flow_plan();
+    plan.freeze(format!("{dir}/plan.json")).unwrap();
+
+    let mut run = create_dev_flow_run(
+        plan.clone(),
+        wish.clone(),
+        record.clone(),
+        Box::new(MockCheck { dir: dir.clone(), fail_checker_id: None }),
+        Box::new(RsMultiCheckpointJudge::default()),
+    )
+    .unwrap();
+    run.retain_completed_artifacts(format!("{dir}/snapshots")).unwrap();
+    run.write_record().unwrap();
+
+    record_file(&mut run, &dir, "design.md", "# Design v0\n", "author-alice");
+    let d0 = run.current().artifact_snapshot_digest().to_owned();
+    let mut run = reopen_with_judge(&plan, &wish, &record, &dir, full_panel_judge("design", &d0, false));
+    assert!(run.evaluate_gates().iter().all(|a| a.outcome == RsCheckpointOutcome::Passed));
+    assert_eq!(run.advance(), RsAdvanceOutcome::EnterNextStage);
+
+    record_file(&mut run, &dir, "impl.rs", "fn v0() {}\n", "author-bob");
+    assert_eq!(run.evaluate_gates()[0].outcome, RsCheckpointOutcome::Passed);
+    assert_eq!(run.advance(), RsAdvanceOutcome::EnterNextStage);
+
+    record_file(&mut run, &dir, "rule.json", "{\"v\":0}\n", "checker-bot");
+    let r0 = run.current().artifact_snapshot_digest().to_owned();
+    let mut run = reopen_with_judge(&plan, &wish, &record, &dir, full_panel_judge("rule_check", &r0, true));
+    assert_eq!(run.evaluate_gates()[2].outcome, RsCheckpointOutcome::Failed);
+    assert_eq!(run.advance(), RsAdvanceOutcome::ReturnToStage);
+    assert_eq!(run.current().stage_id(), "design");
+    assert_eq!(run.current().visit_index(), 1);
+
+    // Modifying design.md on re-entry MUST re-enable designSemanticAccepted (blocks CE-R2a)
+    record_file(&mut run, &dir, "design.md", "# Design v1 REWRITTEN\n", "author-alice");
+    let active_after_edit = run.active_checkpoints_for_current();
+    assert!(active_after_edit.iter().any(|c| c.checkpoint_id == "designSemanticAccepted"));
+
+    let mut run = reopen_with_judge(&plan, &wish, &record, &dir, RsMultiCheckpointJudge::default());
+    let re_eval = run.evaluate_gates();
+    assert!(re_eval.iter().any(|a| a.checkpoint_id == "designSemanticAccepted" && a.outcome == RsCheckpointOutcome::Unevaluated));
+    assert_eq!(run.advance(), RsAdvanceOutcome::RemainBlocked);
+
+    // Providing semantic review on the modified digest allows advancing to implement[1]
+    let d1 = run.current().artifact_snapshot_digest().to_owned();
+    let mut run = reopen_with_judge(&plan, &wish, &record, &dir, full_panel_judge("design", &d1, false));
+    assert!(run.evaluate_gates().iter().all(|a| a.outcome == RsCheckpointOutcome::Passed));
+    assert_eq!(run.advance(), RsAdvanceOutcome::EnterNextStage);
+    assert_eq!(run.current().stage_id(), "implement");
 }
 
 #[test]
@@ -1180,6 +1240,7 @@ fn checkpoint_sync_allows_monotone_tightening_and_rejects_unwaived_removal_with_
     }));
     let out_agent = Command::new(env!("CARGO_BIN_EXE_xdesign"))
         .current_dir(&p.root)
+        .env("XDESIGN_ENFORCE_SIGNATURES", "1")
         .env("XDESIGN_IDENTITY_DIR", &id_dir)
         .env_remove("XDESIGN_STORE_ROOT")
         .env_remove("XDESIGN_REMOTE")
@@ -1213,6 +1274,7 @@ fn checkpoint_sync_allows_monotone_tightening_and_rejects_unwaived_removal_with_
     }));
     let out_human = Command::new(env!("CARGO_BIN_EXE_xdesign"))
         .current_dir(&p.root)
+        .env("XDESIGN_ENFORCE_SIGNATURES", "1")
         .env("XDESIGN_IDENTITY_DIR", &id_dir)
         .env_remove("XDESIGN_STORE_ROOT")
         .env_remove("XDESIGN_REMOTE")
@@ -1630,6 +1692,7 @@ fn checkpoint_waive_and_sync_allows_human_signed_policy_relaxation_and_preserves
     // Verify `xdesign checkpoint waive` rejects an agent key.
     let agent_waive = Command::new(env!("CARGO_BIN_EXE_xdesign"))
         .current_dir(&p.root)
+        .env("XDESIGN_ENFORCE_SIGNATURES", "1")
         .env("XDESIGN_IDENTITY_DIR", &id_dir)
         .env("XDESIGN_IDENTITY_KEY", &agent.key_id)
         .env_remove("XDESIGN_STORE_ROOT")
@@ -1649,6 +1712,7 @@ fn checkpoint_waive_and_sync_allows_human_signed_policy_relaxation_and_preserves
     // Verify `xdesign checkpoint waive` succeeds for the human owner key.
     let human_waive = Command::new(env!("CARGO_BIN_EXE_xdesign"))
         .current_dir(&p.root)
+        .env("XDESIGN_ENFORCE_SIGNATURES", "1")
         .env("XDESIGN_IDENTITY_DIR", &id_dir)
         .env("XDESIGN_IDENTITY_KEY", &human.key_id)
         .env_remove("XDESIGN_STORE_ROOT")
@@ -1679,6 +1743,7 @@ fn checkpoint_waive_and_sync_allows_human_signed_policy_relaxation_and_preserves
     // Sync with the human-signed waiver succeeds, lowers min_judges to 2, and preserves frozen_paths.
     let synced = Command::new(env!("CARGO_BIN_EXE_xdesign"))
         .current_dir(&p.root)
+        .env("XDESIGN_ENFORCE_SIGNATURES", "1")
         .env("XDESIGN_IDENTITY_DIR", &id_dir)
         .env("XDESIGN_IDENTITY_KEY", &human.key_id)
         .env_remove("XDESIGN_STORE_ROOT")
@@ -1768,6 +1833,7 @@ fn dev_flow_allow_lane_scaling_scales_lane0_and_lane1_only() {
         enforce_goal_scope: true,
         allow_lane_scaling: true,
         allow_arbiter_tiebreak: false,
+        require_payload_schema: None,
     });
     plan.freeze(format!("{dir}/plan.json")).unwrap();
     let spec = plan
@@ -1856,6 +1922,7 @@ fn dev_flow_smart_rollback_routes_impl_defect_to_implement_and_restores() {
                 enforce_goal_scope: true,
                 allow_lane_scaling: true,
                 allow_arbiter_tiebreak: false,
+                require_payload_schema: None,
             });
         }
     }
@@ -1987,6 +2054,7 @@ fn dev_flow_independent_arbiter_breaks_split_tie_and_retains_all_verdicts() {
         enforce_goal_scope: true,
         allow_lane_scaling: true,
         allow_arbiter_tiebreak: true,
+        require_payload_schema: None,
     });
     plan.freeze(format!("{dir}/plan.json")).unwrap();
     let spec = plan
@@ -2042,6 +2110,30 @@ fn dev_flow_independent_arbiter_breaks_split_tie_and_retains_all_verdicts() {
     strict_spec.review_policy.as_mut().unwrap().allow_arbiter_tiebreak = false;
     let strict_entry = evaluate_checkpoint(&strict_spec, &visit, "designedDevFlow", "p", "0", "w", "r", &check, &judge).unwrap();
     assert_eq!(strict_entry.outcome, RsCheckpointOutcome::Failed);
+
+    // Unanimous 2/2 non-arbiter rejection CANNOT be overruled by an arbiter Passed verdict (blocks CE-R2b).
+    let v_fail_1 = verdict(RsJudgeAuthority::Agent, "rev-1", RsCheckpointOutcome::Failed, &snap, 2);
+    let v_fail_2 = verdict(RsJudgeAuthority::Agent, "rev-2", RsCheckpointOutcome::Failed, &snap, 2);
+    let mut v_arb_pass = verdict(RsJudgeAuthority::Agent, "kimi:arbiter", RsCheckpointOutcome::Passed, &snap, 2);
+    v_arb_pass.arbiter = true;
+    let mut unanimous_reject_judge = RsMultiCheckpointJudge::default();
+    unanimous_reject_judge
+        .verdicts_by_checkpoint
+        .insert("ruleSemanticAccepted".into(), vec![v_fail_1, v_fail_2, v_arb_pass.clone()]);
+    assert_eq!(
+        evaluate_checkpoint(spec, &visit, "designedDevFlow", "p", "0", "w", "r", &check, &unanimous_reject_judge),
+        Err(RsGateError::JudgmentRefused)
+    );
+
+    // Solo arbiter on visit 0 without prior rework cannot bypass initial reviewers.
+    let mut solo_arb_judge = RsMultiCheckpointJudge::default();
+    solo_arb_judge
+        .verdicts_by_checkpoint
+        .insert("ruleSemanticAccepted".into(), vec![v_arb_pass]);
+    assert_eq!(
+        evaluate_checkpoint(spec, &visit, "designedDevFlow", "p", "0", "w", "r", &check, &solo_arb_judge),
+        Err(RsGateError::JudgmentRefused)
+    );
 }
 
 #[test]
@@ -2108,4 +2200,110 @@ fn dev_flow_accepts_json_goal_manifest_without_sysml() {
         .find(|a| a["checkpoint_id"] == "designSyntacticAccepted")
         .expect("missing designSyntacticAccepted");
     assert_eq!(syn["outcome"], "passed");
+}
+
+#[test]
+fn checkpoint_waive_and_sync_works_unsigned_by_default() {
+    let p = CliProject::new("unsigned-waiver");
+    p.write("docs/design.md", "# Design\n");
+    p.write(
+        "mbse/wishes/dev-unsigned.sysml",
+        "package DevUnsigned { requirement def R { doc /* unsigned waiver test */ } }\n",
+    );
+    p.install_pass_fail_checker("checkpoints/scripts/syn_a.py", &["rule-a"], None);
+    p.install_pass_fail_checker("checkpoints/scripts/syn_b.py", &["rule-b"], None);
+    p.write_json(
+        "checkpoints/library.json",
+        &json!({
+            "schema_version": 1,
+            "checkpoints": [
+                {
+                    "checkpoint_id": "syn-a", "title": "Syn A", "description": "Check A.",
+                    "kind": "syntactic", "tags": ["test"],
+                    "rules": [{"rule_id": "rule-a", "condition": "Rule A holds.", "reads": ["docs/design.md"]}],
+                    "inputs": ["docs/design.md"],
+                    "executor": {"mode": "script", "command_uri": "checkpoints/scripts/syn_a.py"},
+                    "version": 1, "created_at": "2026-12-20T00:00:00Z", "updated_at": "2026-12-20T00:00:00Z",
+                    "source": "manual", "history": []
+                },
+                {
+                    "checkpoint_id": "syn-b", "title": "Syn B", "description": "Check B.",
+                    "kind": "syntactic", "tags": ["test"],
+                    "rules": [{"rule_id": "rule-b", "condition": "Rule B holds.", "reads": ["docs/design.md"]}],
+                    "inputs": ["docs/design.md"],
+                    "executor": {"mode": "script", "command_uri": "checkpoints/scripts/syn_b.py"},
+                    "version": 1, "created_at": "2026-12-20T00:00:00Z", "updated_at": "2026-12-20T00:00:00Z",
+                    "source": "manual", "history": []
+                }
+            ]
+        }),
+    );
+    p.write_json(
+        "checks_ab.json",
+        &json!({
+            "schema_version": 1,
+            "checks": [],
+            "stage_checks": [{"stage_id": "design", "library_ids": ["syn-a", "syn-b"]}]
+        }),
+    );
+    p.write_json(
+        "checks_a.json",
+        &json!({
+            "schema_version": 1,
+            "checks": [],
+            "stage_checks": [{"stage_id": "design", "library_ids": ["syn-a"]}]
+        }),
+    );
+    p.json(&["init", "dev-unsigned", "--flow", "dev-flow", "--checks", "checks_ab.json"], 0);
+
+    // Without any identity directory or XDESIGN_ENFORCE_SIGNATURES, waive + sync succeeds unsigned.
+    let no_id = p.root.join("nonexistent-id");
+    let waive_out = Command::new(env!("CARGO_BIN_EXE_xdesign"))
+        .current_dir(&p.root)
+        .env("XDESIGN_IDENTITY_DIR", &no_id)
+        .env_remove("XDESIGN_ENFORCE_SIGNATURES")
+        .env_remove("XDESIGN_STORE_ROOT")
+        .args([
+            "checkpoint", "waive", "dev-unsigned",
+            "--reason", "Drop syn-b in unsigned mode.",
+            "--remove-checkpoint", "designSyntacticAccepted__syn-b",
+            "--out", "cache/waivers/unsigned.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        waive_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&waive_out.stdout),
+        String::from_utf8_lossy(&waive_out.stderr)
+    );
+    let waive_json: Value = serde_json::from_slice(&waive_out.stdout).unwrap();
+    assert_eq!(waive_json["unsigned"], true);
+
+    let sync_out = Command::new(env!("CARGO_BIN_EXE_xdesign"))
+        .current_dir(&p.root)
+        .env("XDESIGN_IDENTITY_DIR", &no_id)
+        .env_remove("XDESIGN_ENFORCE_SIGNATURES")
+        .env_remove("XDESIGN_STORE_ROOT")
+        .args([
+            "checkpoint", "sync", "dev-unsigned",
+            "--checks", "checks_a.json",
+            "--human-waiver", "cache/waivers/unsigned.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sync_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&sync_out.stdout),
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let sync_json: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert_eq!(
+        sync_json["removed_checkpoints"],
+        json!(["designSyntacticAccepted__syn-b"])
+    );
+    assert_eq!(sync_json["waiver_signed_by"]["mode"], "local_unsigned");
 }

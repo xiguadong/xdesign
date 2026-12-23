@@ -7,7 +7,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use xdesign::core::{sha256_bytes, valid_digest, RsFlowPlan};
-use xdesign::dev_flow::{designed_dev_flow_plan, validate_dev_flow_plan};
+use xdesign::dev_flow::{
+    designed_dev_flow_plan, designed_dev_flow_v2_plan, validate_dev_flow_plan,
+    validate_dev_flow_v2_plan,
+};
 use xdesign::simple_flow::{designed_simple_flow_plan, validate_designed_plan};
 use xdesign::wish_verify::{validate_wish_verify_plan, wish_verify_flow_plan};
 
@@ -212,6 +215,7 @@ pub fn blueprint(flow: &str) -> Result<RsFlowPlan, String> {
         "simple-flow" => Ok(designed_simple_flow_plan()),
         "wish-verify" => Ok(wish_verify_flow_plan()),
         "dev-flow" => Ok(designed_dev_flow_plan()),
+        "dev-flow-v2" => Ok(designed_dev_flow_v2_plan()),
         _ => Err(format!("unsupported flow: {flow}")),
     }
 }
@@ -238,6 +242,7 @@ pub fn parse_plan(registry: &Registry, plan_bytes: &[u8]) -> Result<RsFlowPlan, 
         "simple-flow" => validate_designed_plan(&plan),
         "wish-verify" => validate_wish_verify_plan(&plan),
         "dev-flow" => validate_dev_flow_plan(&plan),
+        "dev-flow-v2" => validate_dev_flow_v2_plan(&plan),
         _ => return Err("unsupported stored flow".into()),
     }
     .map_err(|error| format!("invalid flow plan: {error:?}"))?;

@@ -496,6 +496,8 @@ fn custom_check_bindings_are_rejected_for_wish_verify() {
             None,
         )],
         stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
     };
     assert_eq!(
         apply_check_bindings(&mut plan, &non_default),
@@ -511,6 +513,8 @@ fn custom_check_bindings_are_rejected_for_wish_verify() {
             Some("tools/checks/simple_requirements.py"),
         )],
         stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
     };
     assert_eq!(
         apply_check_bindings(&mut plan, &command),
@@ -528,6 +532,8 @@ fn custom_check_bindings_are_rejected_for_wish_verify() {
             None,
         )],
         stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
     };
     apply_check_bindings(&mut plan, &defaults).unwrap();
     apply_check_bindings(
@@ -536,6 +542,8 @@ fn custom_check_bindings_are_rejected_for_wish_verify() {
             schema_version: 1,
             checks: vec![],
             stage_checks: vec![],
+            actions: vec![],
+            prompts: vec![],
         },
     )
     .unwrap();
@@ -551,6 +559,8 @@ fn library_check_bindings_are_rejected_for_wish_verify() {
     let config = RsCheckBindingConfig {
         schema_version: 1,
         stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
         checks: vec![
             RsCheckBinding {
                 files: vec![],

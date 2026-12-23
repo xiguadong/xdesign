@@ -1,5 +1,8 @@
+mod actions;
+pub mod locks;
 mod persistent;
 mod store;
+mod verify;
 mod work;
 
 use serde::Deserialize;
@@ -70,46 +73,32 @@ impl std::fmt::Display for StageError {
 }
 
 pub const HELP: &str =
-    "Usage: xdesign init WISH_ID --flow simple-flow|wish-verify|dev-flow [--wish FILE] [--checks FILE] [--remote URL | --target NAME]
-       xdesign next WISH_ID [--remote URL | --target NAME]
-       xdesign check WISH_ID [--result FILE] [--operation-id ID] [--remote URL | --target NAME]
+    "Usage: xdesign pm version|feature|decision|explore|req-baseline|summary [OPTIONS]
+       xdesign init WISH_ID --flow dev-flow-v2|dev-flow [--wish FILE] [--checks FILE] [--store-root PATH]
+       xdesign next WISH_ID [--store-root PATH]
+       xdesign act WISH_ID ACTION_ID [--dry-run] [--operation-id ID] [--store-root PATH] [-- EXTRA_ARGS...]
+       xdesign check WISH_ID [--result FILE] [--syntactic-only] [--operation-id ID] [--store-root PATH]
+       xdesign verify WISH_ID [--store-root PATH]
+       xdesign signoff WISH_ID (--accept | --reject | --target-blocked) --rationale TEXT [--return-stage STAGE] [--checkpoint ID] [--identity HANDLE] [--operation-id ID] [--store-root PATH]
+       xdesign inspect WISH_ID [--json | --backend legacy|store [--revision N]] [--store-root PATH]
+       xdesign locks [--wish WISH_ID] [--store-root PATH] [--json]
        xdesign store COMMAND [OPTIONS]
-       xdesign checkpoint list|show CHECKPOINT_ID|save --request FILE|waive WISH_ID --reason TEXT [--remove-checkpoint CP]... [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE|sync WISH_ID --checks FILE [--human-waiver FILE] [--remote URL | --target NAME]
-       xdesign identity init|show|export|list|use [OPTIONS]
-       xdesign project auth init|status [OPTIONS]
-       xdesign key add|list|revoke [OPTIONS]
-       xdesign audit list|verify [OPTIONS]
-       xdesign target set|list|use|rm [OPTIONS]
-       xdesign whoami [--remote URL | --target NAME | --store-root PATH]
-       xdesign web [--host HOST] [--port PORT] [--open]
        xdesign --help
 
-Run from the project root. init imports checkpoints/goals/WISH_ID.json, docs/project/wishes/WISH_ID.md, or mbse/wishes/WISH_ID.sysml by default (or pass --wish FILE).
---checks FILE binds SimpleFlow or dev-flow checkpoints to the default deterministic checker,
-a project command script, or a reusable checkpoint from checkpoints/library.json
-(mode library with library_id, or stage_checks[].library_ids[] for dev-flow multi-syntactic
-stages); the binding is frozen into the run plan. The checkpoint command lists, shows,
-saves the project checkpoint library, and monotonically syncs active runs with new rules.
-next returns current work without changing the stored head. check records outputs,
-evaluates the stage's gates and returns correction work, rollback work, successor work
-or completion. Semantic gates require a snapshot-bound judgment (or per-checkpoint
-judgments[]) in the optional result JSON; see docs/design/stage-cli.md for the exchange
-schema. New runs use .xdesign/ and materialize operational state in cache/. Existing
-cache-backed runs stay legacy. Signed multi-user writes use Ed25519 keys stored in
-~/.xdesign/identity/ (created via 'xdesign identity init' and registered via
-'xdesign project auth init' / 'xdesign key add'). web serves the embedded operator
-web UI and signed write gateway; loopback by default. Exit codes: 0 work/completed,
-1 blocked check, 2 invalid request or command error. Legacy commands:
-xdesign simple-flow demo ...; xdesign wish-verify demo ...";
+Run from the project root.
+pm manages unified project management records (versions, features, decisions, explore graduations, and SysML requirement baselines) directly inside the immutable .xdesign store.
+init/next/act/check/verify/signoff drive the 6-stage single-iteration flow (dev-flow-v2) with 3-layer upstream freeze locks (R / L1 / L2).
+locks --json exports active upstream frozen artifacts for real-time PreToolUse document hooks.
+inspect --json exports a read-only run snapshot for external observer tools (:8767/trace/<wish_id>).";
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResultArtifact {
     uri: String,
     sha256: String,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Judgment {
     authority: RsJudgeAuthority,
@@ -119,16 +108,16 @@ struct Judgment {
     artifact_snapshot_digest: String,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckpointJudgment {
     checkpoint_id: String,
     verdicts: Vec<RsJudgeVerdict>,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StageResult {
+pub(super) struct StageResult {
     wish_id: String,
     run_id: String,
     stage_id: String,
@@ -315,12 +304,28 @@ fn response(stored: &Stored, run: &RsFlowRun) -> Result<Value, String> {
         } else {
             "Apply exactly these frozen checkpoint criteria; independent review does not replace script checks or advancement integrity."
         };
+        let available_actions: Vec<Value> = run
+            .plan()
+            .actions_for_stage(visit.stage_id())
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "action_id": a.action_id,
+                    "description": a.description,
+                    "mutates_artifacts": a.mutates_artifacts,
+                    "auto_record_artifacts": a.auto_record_artifacts,
+                })
+            })
+            .collect();
+        let stage_prompts = run.plan().prompts_for_stage(visit.stage_id());
         json!({ "stage_id": visit.stage_id(), "visit_index": visit.visit_index(),
             "artifact_revision": visit.artifact_revision(), "artifact_snapshot_digest": visit.artifact_snapshot_digest(),
             "returned_from": visit.returned_from(),
             "goal": work.goal, "instructions": work.instructions, "inputs": work.inputs,
             "input_artifacts": [stored.registry.wish_model_uri],
             "expected_outputs": work.expected_outputs, "frozen_output_paths": work.frozen_paths,
+            "available_actions": available_actions,
+            "frozen_prompts": stage_prompts,
             "exit_checkpoints": stage_gates, "current_assessments": assessments,
             "correction_reasons": corrections, "collection_diagnostics": collection.diagnostics,
             "candidate_artifacts": collection.artifacts, "candidate_snapshot_digest": collection.snapshot,
@@ -358,13 +363,19 @@ fn compact_gate(gate: &xdesign::core::RsCheckpointSpec) -> Value {
     if let Some(policy) = &gate.review_policy {
         obj["review_policy"] = serde_json::to_value(policy).unwrap_or(Value::Null);
     }
+    if let Some(sem_exec) = &gate.semantic_executor {
+        obj["semantic_executor"] = json!({
+            "executor_id": sem_exec.executor_id,
+            "command_uri": sem_exec.command_uri,
+        });
+    }
     obj
 }
 
 /// Latest completed evidence per source URI, without conflating earlier versions.
 fn workspace_changes(run: &RsFlowRun) -> Vec<Value> {
     let current_stage = run.current().stage_id();
-    let is_dev_flow = run.plan().plan_id == "designedDevFlow";
+    let is_dev_flow = xdesign::dev_flow::is_dev_flow_plan_id(&run.plan().plan_id);
     let upstream_stages: BTreeSet<&str> = if is_dev_flow {
         let mut set = BTreeSet::new();
         let mut stage = run.plan().initial_stage();
@@ -718,6 +729,7 @@ fn check(
     id: &str,
     result_uri: Option<&str>,
     operation_id: Option<&str>,
+    syntactic_only: bool,
     handle: Option<&xdesign::storage::RsStore>,
 ) -> Result<(Value, i32), StageError> {
     if store::is_persistent(id, handle)? {
@@ -728,6 +740,7 @@ fn check(
             id,
             result_uri,
             &operation_id,
+            syntactic_only,
             handle.ok_or("missing persistent handle")?,
         )
     } else {
@@ -735,67 +748,204 @@ fn check(
     }
 }
 
+fn signoff(
+    id: &str,
+    decision: &str,
+    rationale: &str,
+    checkpoint_override: Option<&str>,
+    return_stage_override: Option<&str>,
+    identity_override: Option<&str>,
+    operation_id: Option<&str>,
+    handle: Option<&xdesign::storage::RsStore>,
+) -> Result<(Value, i32), StageError> {
+    let store = handle.ok_or("signoff requires a persistent store")?;
+    let (stored, run, _) = observe(id, Some(store))?;
+    if run.status() == RsFlowStatus::Completed {
+        return Err("run is already completed".into());
+    }
+    let visit = run.current();
+    let stage_id = visit.stage_id();
+    let stage_gates = run.plan().checkpoints_of(stage_id);
+    let active_gates = run.active_checkpoints_for_current();
+    let target_gate = if let Some(cp_id) = checkpoint_override {
+        stage_gates
+            .iter()
+            .copied()
+            .find(|g| g.checkpoint_id == cp_id && g.kind == RsCheckKind::Semantic && g.human_may_judge)
+            .ok_or_else(|| format!("checkpoint '{cp_id}' is not a human-judgeable semantic gate on stage '{stage_id}'"))?
+    } else if let Some(rel) = stage_gates
+        .iter()
+        .copied()
+        .find(|g| g.checkpoint_id == "humanReleaseAccepted" && g.human_may_judge)
+    {
+        rel
+    } else {
+        let human_only: Vec<_> = active_gates
+            .iter()
+            .copied()
+            .filter(|g| g.kind == RsCheckKind::Semantic && g.human_may_judge && !g.agent_may_judge)
+            .collect();
+        if human_only.len() == 1 {
+            human_only[0]
+        } else {
+            let human_any: Vec<_> = stage_gates
+                .iter()
+                .copied()
+                .filter(|g| g.kind == RsCheckKind::Semantic && g.human_may_judge)
+                .collect();
+            if human_any.len() == 1 {
+                human_any[0]
+            } else {
+                return Err(format!(
+                    "stage '{stage_id}' has no unambiguous human signoff checkpoint; pass --checkpoint ID"
+                )
+                .into());
+            }
+        }
+    };
+
+    let requires_sig = xdesign::auth::store::auth_mode(store)
+        .map_err(|e| e.to_string())?
+        == xdesign::auth::AuthMode::SignedRequired;
+    let human_identity = if requires_sig {
+        let id_dir = xdesign::auth::identity::default_identity_dir().map_err(|e| e.to_string())?;
+        let identity = xdesign::auth::identity::load_private_identity(&id_dir, None)
+            .map_err(|e| e.to_string())?;
+        identity.handle
+    } else if let Some(ident) = identity_override.map(str::trim).filter(|s| !s.is_empty()) {
+        ident.to_owned()
+    } else if let Ok(id_dir) = xdesign::auth::identity::default_identity_dir() {
+        xdesign::auth::identity::load_private_identity(&id_dir, None)
+            .map(|id| id.handle)
+            .map_err(|_| {
+                "signoff requires --identity HANDLE when no local ~/.xdesign/identity key is initialized".to_owned()
+            })?
+    } else {
+        return Err("signoff requires --identity HANDLE".into());
+    };
+
+    let work = stored.work.stage(stage_id)?;
+    let collection = work::collect(work, run.plan(), visit, &[])?;
+    let outcome = match decision {
+        "accept" => RsCheckpointOutcome::Passed,
+        "reject" | "target_blocked" => RsCheckpointOutcome::Failed,
+        other => return Err(format!("unsupported signoff decision: {other}").into()),
+    };
+    let require_criteria = target_gate
+        .review_policy
+        .as_ref()
+        .is_some_and(|p| p.require_per_criterion_verdicts);
+    let criterion_verdicts = if require_criteria {
+        (0..target_gate.criteria.len())
+            .map(|i| xdesign::core::RsCriterionVerdict {
+                criterion_index: i as u32,
+                outcome,
+                rationale: rationale.to_owned(),
+                evidence_refs: vec![],
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let verdict = RsJudgeVerdict {
+        authority: RsJudgeAuthority::Human,
+        identity: human_identity.clone(),
+        outcome,
+        rationale: rationale.to_owned(),
+        artifact_snapshot_digest: collection.snapshot.clone(),
+        criterion_verdicts,
+        out_of_scope_notes: vec![],
+        crystallize_candidates: vec![],
+        dispatch_ref: None,
+        route_lane: None,
+        suggested_return_stage: if decision == "reject" {
+            return_stage_override.map(str::to_owned)
+        } else {
+            None
+        },
+        arbiter: false,
+        payload_schema: Some("xdesign.human_signoff.v1".into()),
+        payload: Some(json!({
+            "decision": decision,
+            "checkpoint_id": target_gate.checkpoint_id,
+            "rationale": rationale,
+        })),
+    };
+    let stage_result = StageResult {
+        wish_id: stored.registry.wish_id.clone(),
+        run_id: run.run_id().to_owned(),
+        stage_id: stage_id.to_owned(),
+        visit_index: visit.visit_index(),
+        base_revision: visit.artifact_revision(),
+        state_token: stored.token.clone(),
+        description: format!("Human signoff ({decision}) on {}", target_gate.checkpoint_id),
+        performed_by: "xdesign signoff".into(),
+        artifacts: vec![],
+        judgment: None,
+        judgments: vec![CheckpointJudgment {
+            checkpoint_id: target_gate.checkpoint_id.clone(),
+            verdicts: vec![verdict],
+        }],
+    };
+    let inline_bytes = serde_json::to_vec_pretty(&stage_result).map_err(|e| e.to_string())?;
+    let op_id = operation_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let (mut reply, code) =
+        persistent::check_with_inline_result(id, stage_result, inline_bytes, &op_id, store)?;
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("command".into(), json!("signoff"));
+        obj.insert("signoff_decision".into(), json!(decision));
+        obj.insert("signoff_checkpoint".into(), json!(target_gate.checkpoint_id));
+    }
+    Ok((reply, code))
+}
+
 fn dispatch_guarded(
     args: &[String],
     handle: Option<&xdesign::storage::RsStore>,
 ) -> Result<(Value, i32), StageError> {
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["init", id, "--flow", flow] => Ok((
-            init(
-                id,
-                flow,
-                None,
-                None,
-                handle.ok_or("missing persistent handle")?,
-            )?,
-            0,
-        )),
-        ["init", id, "--flow", flow, "--wish", uri] => Ok((
-            init(
-                id,
-                flow,
-                Some(uri),
-                None,
-                handle.ok_or("missing persistent handle")?,
-            )?,
-            0,
-        )),
-        ["init", id, "--flow", flow, "--checks", uri] => Ok((
-            init(
-                id,
-                flow,
-                None,
-                Some(uri),
-                handle.ok_or("missing persistent handle")?,
-            )?,
-            0,
-        )),
-        ["init", id, "--flow", flow, "--wish", wish, "--checks", checks] => Ok((
-            init(
-                id,
-                flow,
-                Some(wish),
-                Some(checks),
-                handle.ok_or("missing persistent handle")?,
-            )?,
-            0,
-        )),
-        ["init", id, "--flow", flow, "--checks", checks, "--wish", wish] => Ok((
-            init(
-                id,
-                flow,
-                Some(wish),
-                Some(checks),
-                handle.ok_or("missing persistent handle")?,
-            )?,
-            0,
-        )),
-        ["next", id] => {
+    let cmd = args.first().map(String::as_str).unwrap_or("");
+    let id = args.get(1).map(String::as_str).ok_or("missing wish ID")?;
+    match cmd {
+        "init" => {
+            let mut flow: Option<&str> = None;
+            let mut wish: Option<&str> = None;
+            let mut checks: Option<&str> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--flow" => {
+                        flow = args.get(i + 1).map(String::as_str);
+                        i += 2;
+                    }
+                    "--wish" => {
+                        wish = args.get(i + 1).map(String::as_str);
+                        i += 2;
+                    }
+                    "--checks" => {
+                        checks = args.get(i + 1).map(String::as_str);
+                        i += 2;
+                    }
+                    _ => return Err(format!("invalid arguments\n{HELP}").into()),
+                }
+            }
+            let flow = flow.ok_or_else(|| format!("invalid arguments\n{HELP}"))?;
+            Ok((
+                init(
+                    id,
+                    flow,
+                    wish,
+                    checks,
+                    handle.ok_or("missing persistent handle")?,
+                )?,
+                0,
+            ))
+        }
+        "next" => {
+            if args.len() != 2 {
+                return Err(format!("invalid arguments\n{HELP}").into());
+            }
             if let Some(store) = handle {
                 if let Some(response) = xdesign::storage::cli::read_completed_project(store, id)? {
                     return Ok((response, 0));
@@ -803,14 +953,169 @@ fn dispatch_guarded(
             }
             Ok((observe(id, handle)?.2, 0))
         }
-        ["check", id] => check(id, None, None, handle),
-        ["check", id, "--result", uri] => check(id, Some(uri), None, handle),
-        ["check", id, "--operation-id", operation] => check(id, None, Some(operation), handle),
-        ["check", id, "--result", uri, "--operation-id", operation] => {
-            check(id, Some(uri), Some(operation), handle)
+        "verify" => {
+            if args.len() != 2 {
+                return Err(format!("invalid arguments\n{HELP}").into());
+            }
+            let (stored, run, _) = observe(id, handle)?;
+            Ok(verify::verify_run(&stored, &run))
         }
-        ["check", id, "--operation-id", operation, "--result", uri] => {
-            check(id, Some(uri), Some(operation), handle)
+        "check" => {
+            let mut result_uri: Option<&str> = None;
+            let mut operation_id: Option<&str> = None;
+            let mut syntactic_only = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--result" => {
+                        result_uri = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --result")?,
+                        );
+                        i += 2;
+                    }
+                    "--operation-id" => {
+                        operation_id = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --operation-id")?,
+                        );
+                        i += 2;
+                    }
+                    "--syntactic-only" => {
+                        syntactic_only = true;
+                        i += 1;
+                    }
+                    _ => return Err(format!("invalid arguments\n{HELP}").into()),
+                }
+            }
+            check(id, result_uri, operation_id, syntactic_only, handle)
+        }
+        "act" => {
+            let action_id = args
+                .get(2)
+                .filter(|a| !a.starts_with("--"))
+                .ok_or("usage: xdesign act WISH_ID ACTION_ID [--dry-run] [--operation-id ID] [-- EXTRA_ARGS...]")?;
+            let mut dry_run = false;
+            let mut operation_id: Option<String> = None;
+            let mut extra_args: Vec<String> = Vec::new();
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--operation-id" => {
+                        let val = args
+                            .get(i + 1)
+                            .filter(|v| !v.starts_with("--"))
+                            .ok_or("missing value for --operation-id")?;
+                        operation_id = Some(val.clone());
+                        i += 2;
+                    }
+                    "--" => {
+                        extra_args.extend(args[i + 1..].iter().cloned());
+                        break;
+                    }
+                    other => {
+                        return Err(format!("unknown act option: {other}").into());
+                    }
+                }
+            }
+            let op_id = operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            persistent::act(
+                id,
+                action_id,
+                dry_run,
+                &extra_args,
+                &op_id,
+                handle.ok_or("missing persistent handle")?,
+            )
+        }
+        "signoff" => {
+            let mut decision: Option<&str> = None;
+            let mut rationale: Option<&str> = None;
+            let mut checkpoint: Option<&str> = None;
+            let mut return_stage: Option<&str> = None;
+            let mut identity: Option<&str> = None;
+            let mut operation_id: Option<&str> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--accept" => {
+                        if decision.is_some() {
+                            return Err("signoff accepts exactly one of --accept, --reject, or --target-blocked".into());
+                        }
+                        decision = Some("accept");
+                        i += 1;
+                    }
+                    "--reject" => {
+                        if decision.is_some() {
+                            return Err("signoff accepts exactly one of --accept, --reject, or --target-blocked".into());
+                        }
+                        decision = Some("reject");
+                        i += 1;
+                    }
+                    "--target-blocked" => {
+                        if decision.is_some() {
+                            return Err("signoff accepts exactly one of --accept, --reject, or --target-blocked".into());
+                        }
+                        decision = Some("target_blocked");
+                        i += 1;
+                    }
+                    "--rationale" => {
+                        rationale = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --rationale")?,
+                        );
+                        i += 2;
+                    }
+                    "--checkpoint" => {
+                        checkpoint = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --checkpoint")?,
+                        );
+                        i += 2;
+                    }
+                    "--return-stage" => {
+                        return_stage = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --return-stage")?,
+                        );
+                        i += 2;
+                    }
+                    "--identity" => {
+                        identity = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --identity")?,
+                        );
+                        i += 2;
+                    }
+                    "--operation-id" => {
+                        operation_id = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --operation-id")?,
+                        );
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown signoff option: {other}").into()),
+                }
+            }
+            let decision = decision.ok_or(
+                "signoff requires one of --accept, --reject, or --target-blocked",
+            )?;
+            let rationale = rationale
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .ok_or("signoff requires a non-empty --rationale TEXT")?;
+            signoff(id, decision, rationale, checkpoint, return_stage, identity, operation_id, handle)
         }
         _ => Err(format!("invalid arguments\n{HELP}").into()),
     }
@@ -899,9 +1204,50 @@ fn inspect_backend(
 pub fn dispatch(args: &[String]) -> Result<(Value, i32), String> {
     dispatch_command(args).map_err(|e| e.to_string())
 }
+fn extract_store_root_flag(
+    args: &[String],
+) -> Result<(Option<std::path::PathBuf>, Vec<String>), StageError> {
+    let mut store_root: Option<std::path::PathBuf> = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--store-root" {
+            if store_root.is_some() {
+                return Err("duplicate --store-root".into());
+            }
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| StageError::from("missing value for --store-root"))?;
+            store_root = Some(std::path::PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--store-root=") {
+            if store_root.is_some() {
+                return Err("duplicate --store-root".into());
+            }
+            if val.is_empty() {
+                return Err(StageError::Store(
+                    xdesign::storage::RsStoreError::InvalidInput(
+                        "location_reason=invalid_input; empty store root override".into(),
+                    ),
+                ));
+            }
+            store_root = Some(std::path::PathBuf::from(val));
+            i += 1;
+        } else {
+            rest.push(arg.clone());
+            i += 1;
+        }
+    }
+    Ok((store_root, rest))
+}
+
 fn dispatch_command(args: &[String]) -> Result<(Value, i32), StageError> {
     use crate::project_backend::{self, Cache};
     use xdesign::storage::{cli, RsStore};
+    let (flag_store_root, stripped_args) = extract_store_root_flag(args)?;
+    let args = stripped_args.as_slice();
     let id = args.get(1).ok_or("missing wish ID")?;
     store::wish_id(id)?;
     let project = std::env::current_dir()
@@ -909,18 +1255,26 @@ fn dispatch_command(args: &[String]) -> Result<(Value, i32), StageError> {
         .map_err(|e| e.to_string())?;
     let cache = project_backend::classify(&project, id).map_err(backend_error)?;
     let inspection = if args.first().is_some_and(|a| a == "inspect") {
-        if args.get(2).map(String::as_str) != Some("--backend") || ![4, 6].contains(&args.len()) {
-            return Err("inspect requires --backend legacy|store and optional --revision N".into());
-        }
-        let revision = if args.len() == 6 {
-            if args[4] != "--revision" {
-                return Err("unknown inspect option".into());
-            }
-            Some(args[5].parse::<u64>().map_err(|e| e.to_string())?)
+        if args.len() == 2 || (args.len() == 3 && args[2] == "--json") {
+            Some(("store-summary", None))
+        } else if args.get(2).map(String::as_str) == Some("--backend")
+            && [4, 6].contains(&args.len())
+        {
+            let revision = if args.len() == 6 {
+                if args[4] != "--revision" {
+                    return Err("unknown inspect option".into());
+                }
+                Some(args[5].parse::<u64>().map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            Some((args[3].as_str(), revision))
         } else {
-            None
-        };
-        Some((args[3].as_str(), revision))
+            return Err(
+                "inspect requires --json or --backend legacy|store and optional --revision N"
+                    .into(),
+            );
+        }
     } else {
         None
     };
@@ -928,7 +1282,8 @@ fn dispatch_command(args: &[String]) -> Result<(Value, i32), StageError> {
         let _lease = project_backend::LegacyLease::acquire(&project).map_err(backend_error)?;
         return inspect_backend(id, "legacy", inspection.unwrap().1, None);
     }
-    let explicit = std::env::var_os("XDESIGN_STORE_ROOT").map(std::path::PathBuf::from);
+    let explicit = flag_store_root
+        .or_else(|| std::env::var_os("XDESIGN_STORE_ROOT").map(std::path::PathBuf::from));
     if explicit.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
         return Err(StageError::Store(
             xdesign::storage::RsStoreError::InvalidInput(
@@ -998,11 +1353,23 @@ fn dispatch_command(args: &[String]) -> Result<(Value, i32), StageError> {
         return dispatch_guarded(args, None);
     }
     let initialize = args.first().is_some_and(|a| a == "init");
-    let root = cli::resolve_store_root(&project, None, initialize)?;
+    let root = cli::resolve_store_root(&project, explicit.as_deref(), initialize)?;
     let _root_context = persistent::RootContext::enter(root.clone());
     cli::with_project_store(&project, &root, initialize, |h| {
         let cache = project_backend::classify(&project, id).map_err(backend_error)?;
         if let Some((backend, revision)) = inspection {
+            if backend == "store-summary" {
+                let (mut raw, _) = inspect_backend(id, "store", None, Some(h))?;
+                if let Ok((stored, run, _)) = observe(id, Some(h)) {
+                    let (verify_report, _) = verify::verify_run(&stored, &run);
+                    let changes = workspace_changes(&run);
+                    if let Some(obj) = raw.as_object_mut() {
+                        obj.insert("verify".into(), verify_report);
+                        obj.insert("workspace_changes".into(), json!(changes));
+                    }
+                }
+                return Ok((raw, 0));
+            }
             return inspect_backend(id, backend, revision, Some(h));
         }
         validate_cache(id, &cache, h)?;
@@ -1010,10 +1377,14 @@ fn dispatch_command(args: &[String]) -> Result<(Value, i32), StageError> {
         let signed_action = match cmd_name {
             "init" => Some("wish.init"),
             "check" => Some("wish.check"),
+            "act" if !args.iter().any(|a| a == "--dry-run") => Some("wish.act"),
+            "signoff" => Some("wish.signoff"),
             _ => None,
         };
         let pending_signer = if let Some(action) = signed_action {
-            let requires_human = if cmd_name == "check" {
+            let requires_human = if cmd_name == "signoff" {
+                true
+            } else if cmd_name == "check" {
                 args.windows(2)
                     .find(|w| w[0] == "--result")
                     .and_then(|w| fs::read_to_string(&w[1]).ok())
@@ -1097,19 +1468,20 @@ fn dispatch_command(args: &[String]) -> Result<(Value, i32), StageError> {
     .map_err(StageError::from)
 }
 
-/// Dispatch `xdesign checkpoint sync WISH_ID --checks FILE [--human-waiver FILE]`.
+/// Dispatch `xdesign checkpoint sync WISH_ID --checks FILE [--human-waiver FILE] [--store-root PATH]`.
 pub fn dispatch_checkpoint_sync(args: &[String]) -> (Value, i32) {
-    let parsed = (|| -> Result<(String, String, Option<String>), String> {
+    let parsed = (|| -> Result<(String, String, Option<String>, Option<std::path::PathBuf>), String> {
         let wish_id = args
             .first()
             .filter(|a| !a.starts_with("--"))
             .ok_or_else(|| {
-                "usage: xdesign checkpoint sync WISH_ID --checks FILE [--human-waiver FILE]".to_owned()
+                "usage: xdesign checkpoint sync WISH_ID --checks FILE [--human-waiver FILE] [--store-root PATH]".to_owned()
             })?
             .clone();
         store::wish_id(&wish_id)?;
         let mut checks: Option<String> = None;
         let mut waiver: Option<String> = None;
+        let mut store_root_flag: Option<std::path::PathBuf> = None;
         let mut idx = 1;
         while idx < args.len() {
             match args[idx].as_str() {
@@ -1129,15 +1501,31 @@ pub fn dispatch_checkpoint_sync(args: &[String]) -> (Value, i32) {
                     waiver = Some(val.clone());
                     idx += 2;
                 }
+                "--store-root" => {
+                    let val = args
+                        .get(idx + 1)
+                        .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                        .ok_or_else(|| "missing value for --store-root".to_owned())?;
+                    store_root_flag = Some(std::path::PathBuf::from(val));
+                    idx += 2;
+                }
+                other if other.starts_with("--store-root=") => {
+                    let val = &other["--store-root=".len()..];
+                    if val.is_empty() {
+                        return Err("empty store root override".to_owned());
+                    }
+                    store_root_flag = Some(std::path::PathBuf::from(val));
+                    idx += 1;
+                }
                 other => {
                     return Err(format!("unknown checkpoint sync option: {other}"));
                 }
             }
         }
         let checks = checks.ok_or_else(|| "checkpoint sync requires --checks FILE".to_owned())?;
-        Ok((wish_id, checks, waiver))
+        Ok((wish_id, checks, waiver, store_root_flag))
     })();
-    let (wish_id, checks, waiver) = match parsed {
+    let (wish_id, checks, waiver, store_root_flag) = match parsed {
         Ok(vals) => vals,
         Err(msg) => {
             return (
@@ -1150,7 +1538,8 @@ pub fn dispatch_checkpoint_sync(args: &[String]) -> (Value, i32) {
         let project = std::env::current_dir()
             .and_then(fs::canonicalize)
             .map_err(|e| e.to_string())?;
-        let explicit = std::env::var_os("XDESIGN_STORE_ROOT").map(std::path::PathBuf::from);
+        let explicit = store_root_flag
+            .or_else(|| std::env::var_os("XDESIGN_STORE_ROOT").map(std::path::PathBuf::from));
         if explicit.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             return Err("empty store root override".into());
         }
@@ -1222,11 +1611,19 @@ pub fn dispatch_checkpoint_sync(args: &[String]) -> (Value, i32) {
 }
 
 /// Dispatch `xdesign checkpoint waive WISH_ID --reason TEXT [--remove-checkpoint CP]...
-/// [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE`.
+/// [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE [--store-root PATH]`.
 pub fn dispatch_checkpoint_waive(args: &[String]) -> (Value, i32) {
-    let usage = "usage: xdesign checkpoint waive WISH_ID --reason TEXT [--remove-checkpoint CP]... [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE";
+    let usage = "usage: xdesign checkpoint waive WISH_ID --reason TEXT [--remove-checkpoint CP]... [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE [--store-root PATH]";
     let parsed = (|| -> Result<
-        (String, String, Vec<String>, Vec<String>, Vec<String>, String),
+        (
+            String,
+            String,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            String,
+            Option<std::path::PathBuf>,
+        ),
         String,
     > {
         let wish_id = args
@@ -1240,6 +1637,7 @@ pub fn dispatch_checkpoint_waive(args: &[String]) -> (Value, i32) {
         let mut removed_rules: Vec<String> = Vec::new();
         let mut relaxed_policies: Vec<String> = Vec::new();
         let mut out_path: Option<String> = None;
+        let mut store_root_flag: Option<std::path::PathBuf> = None;
         let mut idx = 1;
         while idx < args.len() {
             match args[idx].as_str() {
@@ -1283,6 +1681,22 @@ pub fn dispatch_checkpoint_waive(args: &[String]) -> (Value, i32) {
                     out_path = Some(val.clone());
                     idx += 2;
                 }
+                "--store-root" => {
+                    let val = args
+                        .get(idx + 1)
+                        .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                        .ok_or_else(|| "missing value for --store-root".to_owned())?;
+                    store_root_flag = Some(std::path::PathBuf::from(val));
+                    idx += 2;
+                }
+                other if other.starts_with("--store-root=") => {
+                    let val = &other["--store-root=".len()..];
+                    if val.is_empty() {
+                        return Err("empty store root override".to_owned());
+                    }
+                    store_root_flag = Some(std::path::PathBuf::from(val));
+                    idx += 1;
+                }
                 other => {
                     return Err(format!("unknown checkpoint waive option: {other}"));
                 }
@@ -1310,34 +1724,42 @@ pub fn dispatch_checkpoint_waive(args: &[String]) -> (Value, i32) {
             removed_rules,
             relaxed_policies,
             out_path,
+            store_root_flag,
         ))
     })();
 
-    let (wish_id, reason, removed_checkpoints, removed_rules, relaxed_policies, out_path) =
-        match parsed {
-            Ok(vals) => vals,
-            Err(msg) => {
-                return (
-                    json!({"schema_version": 1, "ok": false, "error": {"code": "invalid_request", "message": msg}}),
-                    2,
-                );
-            }
-        };
+    let (
+        wish_id,
+        reason,
+        removed_checkpoints,
+        removed_rules,
+        relaxed_policies,
+        out_path,
+        store_root_flag,
+    ) = match parsed {
+        Ok(vals) => vals,
+        Err(msg) => {
+            return (
+                json!({"schema_version": 1, "ok": false, "error": {"code": "invalid_request", "message": msg}}),
+                2,
+            );
+        }
+    };
 
     let result = (|| -> Result<Value, String> {
         let project = std::env::current_dir()
             .and_then(fs::canonicalize)
             .map_err(|e| e.to_string())?;
-        let explicit = std::env::var_os("XDESIGN_STORE_ROOT").map(std::path::PathBuf::from);
+        let explicit = store_root_flag
+            .or_else(|| std::env::var_os("XDESIGN_STORE_ROOT").map(std::path::PathBuf::from));
         if explicit.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             return Err("empty store root override".into());
         }
         let root = xdesign::storage::cli::resolve_store_root(&project, explicit.as_deref(), false)
             .map_err(|e| e.to_string())?;
         let store = xdesign::storage::RsStore::open(&root).map_err(|e| e.to_string())?;
-        let id_dir = xdesign::auth::identity::default_identity_dir().map_err(|e| e.to_string())?;
-        let identity = xdesign::auth::identity::load_private_identity(&id_dir, None)
-            .map_err(|e| e.to_string())?;
+        let requires_sig = xdesign::auth::store::auth_mode(&store).map_err(|e| e.to_string())?
+            == xdesign::auth::AuthMode::SignedRequired;
 
         let payload_value = if relaxed_policies.is_empty() {
             json!({
@@ -1357,37 +1779,51 @@ pub fn dispatch_checkpoint_waive(args: &[String]) -> (Value, i32) {
                 "relaxed_policies": relaxed_policies,
             })
         };
-        let payload_bytes = xdesign::auth::crypto::canonical_json_bytes(&payload_value)
-            .map_err(|e| format!("cannot canonicalize waiver payload: {e}"))?;
-        let envelope = xdesign::auth::envelope::sign_envelope(
-            &identity,
-            store.store_id(),
-            "checkpoint.waiver",
-            &wish_id,
-            None,
-            &payload_bytes,
-        )
-        .map_err(|e| format!("cannot sign waiver envelope: {e}"))?;
-        let signer = xdesign::auth::store::verify_envelope(
-            &store,
-            &envelope,
-            "checkpoint.waiver",
-            &wish_id,
-            &payload_bytes,
-            xdesign::auth::Role::Member,
-            true,
-        )
-        .map_err(|e| format!("human waiver signature rejected: {e}"))?;
-        if signer.key.principal_kind != xdesign::auth::PrincipalKind::Human {
-            return Err(format!(
-                "human waiver requires a 'human' principal key, got '{}'",
-                signer.key.handle
-            ));
-        }
+        let mut waiver_doc = payload_value.clone();
+        let signed_by = if requires_sig {
+            let id_dir =
+                xdesign::auth::identity::default_identity_dir().map_err(|e| e.to_string())?;
+            let identity = xdesign::auth::identity::load_private_identity(&id_dir, None)
+                .map_err(|e| e.to_string())?;
+            let payload_bytes = xdesign::auth::crypto::canonical_json_bytes(&payload_value)
+                .map_err(|e| format!("cannot canonicalize waiver payload: {e}"))?;
+            let envelope = xdesign::auth::envelope::sign_envelope(
+                &identity,
+                store.store_id(),
+                "checkpoint.waiver",
+                &wish_id,
+                None,
+                &payload_bytes,
+            )
+            .map_err(|e| format!("cannot sign waiver envelope: {e}"))?;
+            let signer = xdesign::auth::store::verify_envelope(
+                &store,
+                &envelope,
+                "checkpoint.waiver",
+                &wish_id,
+                &payload_bytes,
+                xdesign::auth::Role::Member,
+                true,
+            )
+            .map_err(|e| format!("human waiver signature rejected: {e}"))?;
+            if signer.key.principal_kind != xdesign::auth::PrincipalKind::Human {
+                return Err(format!(
+                    "human waiver requires a 'human' principal key, got '{}'",
+                    signer.key.handle
+                ));
+            }
+            waiver_doc["envelope"] = serde_json::to_value(&envelope)
+                .map_err(|e| format!("cannot encode envelope: {e}"))?;
+            Some(json!({
+                "key_id": signer.key.key_id,
+                "handle": signer.key.handle,
+                "role": signer.key.role,
+                "principal_kind": signer.key.principal_kind,
+            }))
+        } else {
+            None
+        };
 
-        let mut waiver_doc = payload_value;
-        waiver_doc["envelope"] =
-            serde_json::to_value(&envelope).map_err(|e| format!("cannot encode envelope: {e}"))?;
         let out_rel = std::path::Path::new(&out_path);
         let dest = if out_rel.is_absolute() {
             out_rel.to_path_buf()
@@ -1403,7 +1839,7 @@ pub fn dispatch_checkpoint_waive(args: &[String]) -> (Value, i32) {
         fs::write(&dest, &encoded)
             .map_err(|e| format!("cannot write waiver file {}: {e}", dest.display()))?;
 
-        Ok(json!({
+        let mut reply = json!({
             "schema_version": 1,
             "ok": true,
             "waiver_uri": out_path,
@@ -1412,13 +1848,12 @@ pub fn dispatch_checkpoint_waive(args: &[String]) -> (Value, i32) {
             "removed_checkpoints": removed_checkpoints,
             "removed_rules": removed_rules,
             "relaxed_policies": relaxed_policies,
-            "signed_by": {
-                "key_id": signer.key.key_id,
-                "handle": signer.key.handle,
-                "role": signer.key.role,
-                "principal_kind": signer.key.principal_kind,
-            },
-        }))
+            "unsigned": !requires_sig,
+        });
+        if let Some(sb) = signed_by {
+            reply["signed_by"] = sb;
+        }
+        Ok(reply)
     })();
 
     match result {

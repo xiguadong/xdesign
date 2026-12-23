@@ -288,6 +288,8 @@ fn command_binding_runs_the_bound_project_script_with_the_raw_report_contract() 
             library_id: None,
         }],
         stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
     };
     apply_check_bindings(&mut plan, &config).unwrap();
     plan.freeze(format!("{dir}/plan.json")).unwrap();

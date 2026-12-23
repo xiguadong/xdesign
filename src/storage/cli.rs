@@ -11,6 +11,7 @@ use std::{
 
 const HELP: &str = "Usage: xdesign store init [--root PATH]
        xdesign store info [--root PATH]
+       xdesign store load --from SOURCE_ROOT [--root PATH] [--keep-auth]
        xdesign store save --request FILE [--project-root PATH] [--root PATH]
        xdesign store outcome OPERATION_ID [--root PATH]
        xdesign store request OPERATION_ID --output FILE [--root PATH]
@@ -147,6 +148,8 @@ impl Failure {
 fn option_name(token: &str) -> Option<(&'static str, bool)> {
     match token {
         "--root" => Some(("root", true)),
+        "--from" => Some(("from", true)),
+        "--keep-auth" => Some(("keep-auth", false)),
         "--project-root" => Some(("project-root", true)),
         "--request" => Some(("request", true)),
         "--kind" => Some(("kind", true)),
@@ -170,7 +173,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, Failure> {
         return Err(Failure::invalid("missing store command"));
     };
     let positional_count = match command.as_str() {
-        "init" | "info" | "save" | "list" | "doctor" => 0,
+        "init" | "info" | "load" | "save" | "list" | "doctor" => 0,
         "outcome" | "request" | "get" | "history" | "read" | "checkout" => 1,
         _ => {
             return Err(Failure::invalid(format!(
@@ -180,6 +183,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, Failure> {
     };
     let allowed: BTreeSet<&'static str> = match command.as_str() {
         "init" | "info" => ["root"].into(),
+        "load" => ["root", "from", "keep-auth"].into(),
         "save" => ["root", "project-root", "request"].into(),
         "outcome" | "history" => ["root"].into(),
         "request" => ["root", "out"].into(),
@@ -239,6 +243,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, Failure> {
         )));
     }
     for required in match command.as_str() {
+        "load" => &["from"][..],
         "save" => &["request"][..],
         "read" => &["uri", "out"][..],
         "request" => &["out"][..],
@@ -263,7 +268,7 @@ fn root(arguments: &Arguments) -> Result<PathBuf, Failure> {
     resolve_store_root(
         &project,
         arguments.options.get("root").map(Path::new),
-        arguments.command == "init",
+        matches!(arguments.command.as_str(), "init" | "load"),
     )
     .map_err(|e| Failure::from_error(e, false))
 }
@@ -338,6 +343,13 @@ fn serialize<T: serde::Serialize>(value: &T) -> Result<Value, Failure> {
 
 fn execute(arguments: Arguments) -> Result<Value, Failure> {
     let root = root(&arguments)?;
+    if arguments.command == "load" {
+        let source = Path::new(&arguments.options["from"]);
+        let strip_auth = !arguments.flags.contains("keep-auth");
+        let report = RsStore::load_from(&root, source, strip_auth)
+            .map_err(|e| Failure::from_error(e, false))?;
+        return serialize(&report);
+    }
     if arguments.command == "doctor" {
         let root =
             super::access::absolute_root(&root).map_err(|e| Failure::from_error(e, false))?;

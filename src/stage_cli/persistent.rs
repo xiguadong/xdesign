@@ -324,18 +324,26 @@ pub fn load(id: &str, mode: LoadMode, store: &RsStore) -> Result<Stored, StageEr
         }
     }
 
-    for checker in plan.checkpoints.iter().filter_map(|g| g.checker.as_ref()) {
-        if let Some(bundle) = &checker.bundle {
-            for file in &bundle.files {
-                let stored_file = material(&head, &file.uri)?;
-                if !file.uri.starts_with(&format!("{dir}/executors/"))
-                    || stored_file.role != "checker-executor"
-                    || stored_file.sha256 != file.sha256
-                {
-                    return Err(
-                        "frozen executor identity differs from its retained material".into(),
-                    );
-                }
+    for bundle in plan
+        .checkpoints
+        .iter()
+        .filter_map(|g| g.checker.as_ref().and_then(|c| c.bundle.as_ref()))
+        .chain(
+            plan.checkpoints
+                .iter()
+                .filter_map(|g| g.semantic_executor.as_ref().and_then(|s| s.bundle.as_ref())),
+        )
+        .chain(plan.actions.iter().filter_map(|a| a.bundle.as_ref()))
+    {
+        for file in &bundle.files {
+            let stored_file = material(&head, &file.uri)?;
+            if !file.uri.starts_with(&format!("{dir}/executors/"))
+                || stored_file.role != "checker-executor"
+                || stored_file.sha256 != file.sha256
+            {
+                return Err(
+                    "frozen executor identity differs from its retained material".into(),
+                );
             }
         }
     }
@@ -804,7 +812,7 @@ pub fn init(
             .iter()
             .any(|binding| binding.mode == RsCheckBindingMode::Library)
             || !config.stage_checks.is_empty();
-        if flow == "dev-flow" {
+        if flow == "dev-flow" || flow == "dev-flow-v2" {
             if needs_library {
                 let root = project_root()?;
                 let library = RsCheckpointLibrary::load(&root)
@@ -1103,16 +1111,20 @@ fn add_run_materials(
     )?;
     manifest.put_file(&stored.registry.wish_model_uri, "wish-source")?;
 
-    for checker in stored
+    for bundle in stored
         .plan
         .checkpoints
         .iter()
-        .filter_map(|gate| gate.checker.as_ref())
+        .filter_map(|gate| gate.checker.as_ref().and_then(|c| c.bundle.as_ref()))
+        .chain(stored.plan.checkpoints.iter().filter_map(|gate| {
+            gate.semantic_executor
+                .as_ref()
+                .and_then(|s| s.bundle.as_ref())
+        }))
+        .chain(stored.plan.actions.iter().filter_map(|a| a.bundle.as_ref()))
     {
-        if let Some(bundle) = &checker.bundle {
-            for file in &bundle.files {
-                manifest.put_expected(&file.uri, "checker-executor", &file.sha256)?;
-            }
+        for file in &bundle.files {
+            manifest.put_expected(&file.uri, "checker-executor", &file.sha256)?;
         }
     }
 
@@ -1133,6 +1145,8 @@ fn add_run_materials(
                 if uri.starts_with(&report_prefix)
                     && uri.ends_with(".json")
                     && !uri.ends_with(".record.json")
+                    && !uri.ends_with(".semantic.req.json")
+                    && !uri.ends_with(".semantic.resp.json")
                 {
                     reports.insert(uri.clone(), visit);
                 }
@@ -1313,6 +1327,35 @@ pub fn check(
     id: &str,
     result_uri: Option<&str>,
     operation_id: &str,
+    syntactic_only: bool,
+    store: &RsStore,
+) -> Result<(Value, i32), StageError> {
+    check_with_result(id, result_uri, None, operation_id, syntactic_only, store)
+}
+
+pub fn check_with_inline_result(
+    id: &str,
+    inline_result: StageResult,
+    inline_bytes: Vec<u8>,
+    operation_id: &str,
+    store: &RsStore,
+) -> Result<(Value, i32), StageError> {
+    check_with_result(
+        id,
+        None,
+        Some((inline_result, inline_bytes)),
+        operation_id,
+        true,
+        store,
+    )
+}
+
+fn check_with_result(
+    id: &str,
+    result_uri: Option<&str>,
+    inline: Option<(StageResult, Vec<u8>)>,
+    operation_id: &str,
+    syntactic_only: bool,
     store: &RsStore,
 ) -> Result<(Value, i32), StageError> {
     if existing_outcome(store, operation_id)?.is_none() {
@@ -1327,7 +1370,10 @@ pub fn check(
     let outcome = (|| -> Result<(Value, i32), StageError> {
         let _lock = Lock::acquire(id)?;
         if let Some(receipt) = existing_outcome(&store, operation_id)? {
-            let result_bytes = read_result_bytes(result_uri)?;
+            let result_bytes = match &inline {
+                Some((_, bytes)) => bytes.clone(),
+                None => read_result_bytes(result_uri)?,
+            };
             return recover(&store, id, operation_id, &result_bytes, receipt);
         }
         // No receipt exists for this operation, so nothing it staged has
@@ -1347,9 +1393,23 @@ pub fn check(
             reply["operation_id"] = json!(operation_id);
             return Ok((reply, 0));
         }
-        let result_bytes = read_result_bytes(result_uri)?;
-        let result = parse_result(result_uri, &result_bytes)?;
-        run_check(&store, stored, loaded, result, &result_bytes, operation_id)
+        let (result, result_bytes) = match inline {
+            Some((res, bytes)) => (Some(res), bytes),
+            None => {
+                let bytes = read_result_bytes(result_uri)?;
+                let parsed = parse_result(result_uri, &bytes)?;
+                (parsed, bytes)
+            }
+        };
+        run_check(
+            &store,
+            stored,
+            loaded,
+            result,
+            &result_bytes,
+            operation_id,
+            syntactic_only,
+        )
     })();
     outcome.map_err(|error| match error {
         StageError::Message(message) => {
@@ -1366,6 +1426,7 @@ fn run_check(
     result: Option<StageResult>,
     result_bytes: &[u8],
     operation_id: &str,
+    syntactic_only: bool,
 ) -> Result<(Value, i32), StageError> {
     let integrity: Vec<_> = loaded
         .visits()
@@ -1401,7 +1462,7 @@ fn run_check(
                     .any(|v| v.outcome == xdesign::core::RsCheckpointOutcome::Passed)
             })
     });
-    let dev_flow_drifted = loaded.plan().plan_id == "designedDevFlow"
+    let dev_flow_drifted = xdesign::dev_flow::is_dev_flow_plan_id(&loaded.plan().plan_id)
         && !loaded.upstream_design_drift().is_empty();
     if loaded.artifact_snapshot_directory().is_some() && any_passed_judgment && !dev_flow_drifted {
         for change in super::workspace_changes(&loaded) {
@@ -1478,7 +1539,51 @@ fn run_check(
         artifact_digests: updated,
         removed_artifact_uris: removed,
     })?;
-    let assessments = run.evaluate_gates();
+
+    let mut assessments = run.evaluate_syntactic_gates();
+    if let Some(error) = run.last_error() {
+        return Err(format!("cannot retain assessment: {error}").into());
+    }
+    let syntactic_all_passed = assessments
+        .iter()
+        .all(|a| a.outcome == xdesign::core::RsCheckpointOutcome::Passed)
+        && run.upstream_design_drift().is_empty()
+        && collection.diagnostics.is_empty();
+
+    if syntactic_all_passed && !syntactic_only {
+        let mut supplied_cps: BTreeSet<String> = BTreeSet::new();
+        if let Some(res) = result.as_ref() {
+            if res.judgment.is_some() {
+                for gate in run.active_checkpoints_for_current() {
+                    if gate.kind == xdesign::core::RsCheckKind::Semantic {
+                        supplied_cps.insert(gate.checkpoint_id.clone());
+                    }
+                }
+            }
+            for entry in &res.judgments {
+                supplied_cps.insert(entry.checkpoint_id.clone());
+            }
+        }
+        let exec_verdicts = super::actions::run_semantic_executors(&stored, &run, &supplied_cps)?;
+        if !exec_verdicts.is_empty() {
+            let mut merged = BTreeMap::new();
+            if let Some(res) = result.as_ref() {
+                for entry in &res.judgments {
+                    merged.insert(entry.checkpoint_id.clone(), entry.verdicts.clone());
+                }
+            }
+            for (cp_id, verdicts) in exec_verdicts {
+                merged.entry(cp_id).or_default().extend(verdicts);
+            }
+            run.set_judge(Box::new(xdesign::core::RsMultiCheckpointJudge {
+                verdicts_by_checkpoint: merged,
+                fallback_authority: None,
+            }));
+        }
+    }
+
+    let semantic_assessments = run.evaluate_semantic_gates();
+    assessments.extend(semantic_assessments);
     if let Some(error) = run.last_error() {
         return Err(format!("cannot retain assessment: {error}").into());
     }
@@ -1614,6 +1719,174 @@ fn commit(
     }
 }
 
+/// Execute a declarative in-stage action (`xdesign act WISH_ID ACTION_ID`),
+/// optionally recording produced artifacts atomically into the persistent store.
+pub fn act(
+    id: &str,
+    action_id: &str,
+    dry_run: bool,
+    extra_args: &[String],
+    operation_id: &str,
+    store: &RsStore,
+) -> Result<(Value, i32), StageError> {
+    store::wish_id(id)?;
+    cli::validate_project_write(store)?;
+    if !item_exists(id, store)? {
+        return Err(format!("wish {id} is not initialized in the store").into());
+    }
+    let stored = store::load(id, Some(store))?;
+    let loaded = restore(&stored, Box::new(unjudged()), false)?;
+    if loaded.status() == RsFlowStatus::Completed {
+        return Err("cannot run stage actions on a completed run".into());
+    }
+    let stage_id = loaded.current().stage_id().to_owned();
+    let auto_record = loaded
+        .plan()
+        .action(action_id)
+        .is_some_and(|a| a.auto_record_artifacts);
+    let (resp, digests, resp_uri) =
+        super::actions::run_stage_action(&stored, &loaded, action_id, dry_run, extra_args)?;
+    let exit_code = if resp.status == "ok" { 0 } else { 1 };
+
+    let mut recorded_to_store = false;
+    let mut final_snapshot = loaded.current().artifact_snapshot_digest().to_owned();
+    let mut final_revision = loaded.current().artifact_revision();
+
+    if !dry_run && resp.status == "ok" && auto_record && !digests.is_empty() {
+        let _lock = Lock::acquire(id)?;
+        let writer_stored = store::load_for_writer(id, Some(store))?;
+        let attempt_run_uri = stage_run_attempt(
+            &writer_stored.registry.wish_id,
+            operation_id,
+            &writer_stored.registry.run_record_uri,
+        )?;
+        let mut attempt_stored = writer_stored.clone();
+        attempt_stored.restore_record_uri = attempt_run_uri.clone();
+        let mut run = restore(&attempt_stored, Box::new(unjudged()), false)?;
+        if run.current().stage_id() != stage_id {
+            discard_attempt(id, operation_id);
+            return Err("stage changed while executing action; retry".into());
+        }
+        for digest in &digests {
+            validate_source(&digest.uri)?;
+        }
+        let prior = run.current().artifact_digests();
+        let updated: Vec<_> = digests
+            .iter()
+            .filter(|a| !prior.contains(a))
+            .cloned()
+            .collect();
+        let changed = !updated.is_empty();
+        let named: Vec<String> = if changed {
+            updated.iter().map(|a| a.uri.clone()).collect()
+        } else {
+            digests.iter().map(|a| a.uri.clone()).collect()
+        };
+        run.record_activity(RsActivityEntry {
+            description: format!("Stage action '{action_id}': {}", resp.summary),
+            performed_by: format!("xdesign act:{action_id}"),
+            occurred_at: crate::timestamp(),
+            artifact_uris: named,
+            artifacts_changed: changed,
+            artifact_digests: updated,
+            removed_artifact_uris: vec![],
+        })?;
+        final_snapshot = run.current().artifact_snapshot_digest().to_owned();
+        final_revision = run.current().artifact_revision();
+        let final_state = after_engine(&writer_stored, &attempt_run_uri)?;
+        let mut reply = json!({
+            "schema_version": 1,
+            "command": "act",
+            "wish_id": id,
+            "run_id": run.run_id(),
+            "stage_id": stage_id,
+            "action_id": action_id,
+            "dry_run": false,
+            "status": resp.status,
+            "summary": resp.summary,
+            "produced_artifacts": digests,
+            "report_uri": resp.report_uri,
+            "action_response_uri": resp_uri,
+            "recorded_to_store": true,
+            "artifact_revision": final_revision,
+            "artifact_snapshot_digest": final_snapshot,
+            "details": resp.details,
+            "operation_id": operation_id,
+        });
+        let expected_revision = writer_stored
+            .store_revision
+            .ok_or("persistent act has no expected head")?;
+        let mut metadata = base_metadata(&writer_stored.registry);
+        metadata.insert(
+            "stage_attempt".into(),
+            json!({
+                "base_state_token": writer_stored.token,
+                "action_id": action_id,
+                "command": "act"
+            }),
+        );
+        let mut manifest = Manifest::new(&writer_stored);
+        add_run_materials(&mut manifest, &writer_stored, &run, &attempt_run_uri)?;
+        let response_uri = format!("{}/responses/act-{operation_id}.json", store::directory(id));
+        let response_bytes =
+            serde_json::to_vec_pretty(&reply).map_err(|error| error.to_string())?;
+        let attempts = attempt_directory(id);
+        fs::create_dir_all(&attempts).map_err(|error| format!("cannot create {attempts}: {error}"))?;
+        let attempt_response_uri = stage_attempt_file(
+            &attempts,
+            &format!("response-{operation_id}.json"),
+            &response_bytes,
+        )?;
+        manifest.put_file_from(&attempt_response_uri, &response_uri, "stage-response")?;
+        let request = RsSaveRequest {
+            schema_version: 1,
+            operation_id: operation_id.to_owned(),
+            item_id: id.to_owned(),
+            kind: "wish".into(),
+            expected_revision,
+            metadata,
+            materials: manifest.into_vec(),
+            result: json!({"command": "act", "response": reply, "exit_code": 0}),
+        };
+        let receipt = store.save(&project_root()?, &request).map_err(error)?;
+        let (mut committed_reply, code) = finish_save(&receipt, "act")?;
+        let rev = receipt
+            .revision
+            .ok_or_else(|| format!("committed act operation {operation_id} has no revision"))?;
+        publish_attempt(store, rev, &request)?;
+        discard_attempt(id, operation_id);
+        recorded_to_store = true;
+        if let Some(obj) = committed_reply.as_object_mut() {
+            obj.insert("store_revision".into(), json!(rev));
+            obj.insert("state_token".into(), json!(final_state.token));
+        }
+        let _ = (recorded_to_store, &mut reply);
+        return Ok((committed_reply, code));
+    }
+
+    Ok((
+        json!({
+            "schema_version": 1,
+            "command": "act",
+            "wish_id": id,
+            "run_id": loaded.run_id(),
+            "stage_id": stage_id,
+            "action_id": action_id,
+            "dry_run": dry_run,
+            "status": resp.status,
+            "summary": resp.summary,
+            "produced_artifacts": digests,
+            "report_uri": resp.report_uri,
+            "action_response_uri": resp_uri,
+            "recorded_to_store": recorded_to_store,
+            "artifact_revision": final_revision,
+            "artifact_snapshot_digest": final_snapshot,
+            "details": resp.details,
+        }),
+        exit_code,
+    ))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HumanWaiverFile {
@@ -1626,7 +1899,8 @@ struct HumanWaiverFile {
     removed_rules: Vec<String>,
     #[serde(default)]
     relaxed_policies: Vec<String>,
-    envelope: xdesign::auth::envelope::SignedEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    envelope: Option<xdesign::auth::envelope::SignedEnvelope>,
 }
 
 fn plan_monotone_diff(
@@ -1787,7 +2061,7 @@ pub fn checkpoint_sync(
 
     let mut new_plan = store::blueprint(&flow_id)?;
     let library_inputs = match flow_id.as_str() {
-        "dev-flow" => xdesign::dev_flow::apply_dev_flow_check_bindings(
+        "dev-flow" | "dev-flow-v2" => xdesign::dev_flow::apply_dev_flow_check_bindings(
             &mut new_plan,
             &config,
             Some(&library),
@@ -1874,50 +2148,62 @@ pub fn checkpoint_sync(
                     .into(),
             );
         }
-        let payload_value = if waiver.relaxed_policies.is_empty() {
-            json!({
-                "schema_version": waiver.schema_version,
-                "wish_id": waiver.wish_id,
-                "reason": waiver.reason,
-                "removed_checkpoints": waiver.removed_checkpoints,
-                "removed_rules": waiver.removed_rules,
-            })
-        } else {
-            json!({
-                "schema_version": waiver.schema_version,
-                "wish_id": waiver.wish_id,
-                "reason": waiver.reason,
-                "removed_checkpoints": waiver.removed_checkpoints,
-                "removed_rules": waiver.removed_rules,
-                "relaxed_policies": waiver.relaxed_policies,
-            })
-        };
-        let payload_bytes = xdesign::auth::crypto::canonical_json_bytes(&payload_value)
-            .map_err(|e| format!("non_monotone_sync: cannot canonicalize waiver payload: {e}"))?;
-        let signer = xdesign::auth::store::verify_envelope(
-            store,
-            &waiver.envelope,
-            "checkpoint.waiver",
-            id,
-            &payload_bytes,
-            xdesign::auth::Role::Member,
-            true,
-        )
-        .map_err(|e| format!("non_monotone_sync: human waiver signature rejected: {e}"))?;
-        if signer.key.principal_kind != xdesign::auth::PrincipalKind::Human {
-            return Err(format!(
-                "non_monotone_sync: human waiver requires a 'human' principal key, got '{}'",
-                signer.key.handle
+        let requires_signed_waiver =
+            xdesign::auth::store::auth_mode(store).map_err(|e| e.to_string())?
+                == xdesign::auth::AuthMode::SignedRequired;
+        if requires_signed_waiver {
+            let envelope = waiver.envelope.as_ref().ok_or_else(|| {
+                "non_monotone_sync: human waiver is missing a signed envelope".to_owned()
+            })?;
+            let payload_value = if waiver.relaxed_policies.is_empty() {
+                json!({
+                    "schema_version": waiver.schema_version,
+                    "wish_id": waiver.wish_id,
+                    "reason": waiver.reason,
+                    "removed_checkpoints": waiver.removed_checkpoints,
+                    "removed_rules": waiver.removed_rules,
+                })
+            } else {
+                json!({
+                    "schema_version": waiver.schema_version,
+                    "wish_id": waiver.wish_id,
+                    "reason": waiver.reason,
+                    "removed_checkpoints": waiver.removed_checkpoints,
+                    "removed_rules": waiver.removed_rules,
+                    "relaxed_policies": waiver.relaxed_policies,
+                })
+            };
+            let payload_bytes = xdesign::auth::crypto::canonical_json_bytes(&payload_value)
+                .map_err(|e| format!("non_monotone_sync: cannot canonicalize waiver payload: {e}"))?;
+            let signer = xdesign::auth::store::verify_envelope(
+                store,
+                envelope,
+                "checkpoint.waiver",
+                id,
+                &payload_bytes,
+                xdesign::auth::Role::Member,
+                true,
             )
-            .into());
+            .map_err(|e| format!("non_monotone_sync: human waiver signature rejected: {e}"))?;
+            if signer.key.principal_kind != xdesign::auth::PrincipalKind::Human {
+                return Err(format!(
+                    "non_monotone_sync: human waiver requires a 'human' principal key, got '{}'",
+                    signer.key.handle
+                )
+                .into());
+            }
+            waiver_signer_summary = Some(json!({
+                "key_id": signer.key.key_id,
+                "handle": signer.key.handle,
+                "role": signer.key.role,
+                "principal_kind": signer.key.principal_kind,
+            }));
+            pending_waiver_audit = Some(signer);
+        } else {
+            waiver_signer_summary = Some(json!({
+                "mode": "local_unsigned",
+            }));
         }
-        waiver_signer_summary = Some(json!({
-            "key_id": signer.key.key_id,
-            "handle": signer.key.handle,
-            "role": signer.key.role,
-            "principal_kind": signer.key.principal_kind,
-        }));
-        pending_waiver_audit = Some(signer);
     }
 
     let dir = store::directory(id);

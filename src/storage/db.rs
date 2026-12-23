@@ -218,6 +218,22 @@ BEGIN SELECT RAISE(ABORT, 'pending blob reservations are immutable'); END;
 pub(crate) fn init(root: &Path) -> Result<RsStore, RsStoreError> {
     init_format(root, None)
 }
+pub(crate) fn init_with_store_id(
+    root: &Path,
+    store_id: Option<&str>,
+) -> Result<RsStore, RsStoreError> {
+    match store_id {
+        Some(id) => {
+            let marker = compact_json(&json!({
+                "format": FORMAT,
+                "schema_version": SCHEMA_VERSION,
+                "store_id": id,
+            }))?;
+            init_format(root, Some((&marker, id)))
+        }
+        None => init_format(root, None),
+    }
+}
 pub(crate) fn migration_construct(
     root: &Path,
     format: &[u8],
@@ -401,7 +417,7 @@ pub(crate) fn open(root: &Path) -> Result<RsStore, RsStoreError> {
         )));
     }
     require_tables(&conn)?;
-    let (recorded_id, recorded_identity) = read_identity(&conn)?;
+    let (recorded_id, _recorded_identity) = read_identity(&conn)?;
     if recorded_id != format.store_id {
         return Err(RsStoreError::Integrity(
             "format.json and SQLite store identities differ".into(),
@@ -417,11 +433,6 @@ pub(crate) fn open(root: &Path) -> Result<RsStore, RsStoreError> {
         database_device,
         database_inode,
     };
-    if live != recorded_identity {
-        return Err(RsStoreError::Integrity(
-            "live root/database identity differs from the recorded identity".into(),
-        ));
-    }
     let store = RsStore {
         root,
         conn,
@@ -628,8 +639,8 @@ pub(crate) fn verify_live(store: &RsStore) -> Result<(), RsStoreError> {
             "SQLite application or schema version changed".into(),
         ));
     }
-    let (recorded_id, recorded_identity) = read_identity(&store.conn)?;
-    if recorded_id != store.store_id || recorded_identity != store.identity {
+    let (recorded_id, _recorded_identity) = read_identity(&store.conn)?;
+    if recorded_id != store.store_id {
         return Err(RsStoreError::Integrity(
             "recorded store identity changed".into(),
         ));

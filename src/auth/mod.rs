@@ -29,6 +29,23 @@ pub const REGISTRY_ITEM_KIND: &str = "auth-registry";
 pub const AUDIT_ITEM_ID: &str = "auth-audit";
 pub const AUDIT_ITEM_KIND: &str = "auth-audit";
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: i64 = 300;
+pub const ENFORCE_SIGNATURES_ENV: &str = "XDESIGN_ENFORCE_SIGNATURES";
+
+/// Signature enforcement on `.xdesign` writes is disabled by default so local
+/// iteration and unsigned stores are never blocked by Ed25519 key requirements.
+/// Set `XDESIGN_ENFORCE_SIGNATURES=1` to opt back in for stores that record
+/// `auth_mode = "signed_required"`.
+pub fn signature_enforcement_enabled() -> bool {
+    std::env::var(ENFORCE_SIGNATURES_ENV)
+        .ok()
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

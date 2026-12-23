@@ -155,6 +155,44 @@ pub fn fetch_store_id(base_url: &str) -> Result<String, AuthError> {
         })
 }
 
+pub fn post_json_maybe_signed(
+    base_url: &str,
+    path: &str,
+    action: &str,
+    target: &str,
+    expected_revision: Option<u64>,
+    body: &Value,
+    key_override: Option<&str>,
+    long_timeout: bool,
+) -> Result<Value, AuthError> {
+    let status = get_json(base_url, "/api/auth/status")?;
+    let requires_sig = status
+        .get("auth_mode")
+        .and_then(Value::as_str)
+        == Some("signed_required");
+    if !requires_sig {
+        let body_bytes = serde_json::to_vec(body)
+            .map_err(|e| AuthError::invalid_input(format!("cannot encode request JSON: {e}")))?;
+        let timeout = if long_timeout {
+            CHECK_IO_TIMEOUT
+        } else {
+            DEFAULT_IO_TIMEOUT
+        };
+        let (http_status, payload) = send_http(base_url, "POST", path, &body_bytes, None, timeout)?;
+        return unwrap_api_envelope(http_status, payload);
+    }
+    post_signed_json(
+        base_url,
+        path,
+        action,
+        target,
+        expected_revision,
+        body,
+        key_override,
+        long_timeout,
+    )
+}
+
 pub fn post_signed_json(
     base_url: &str,
     path: &str,
