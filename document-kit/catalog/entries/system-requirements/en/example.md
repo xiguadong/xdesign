@@ -1,60 +1,61 @@
-<!-- document-kit: profile=xdesign-sysml-docs@1.3.0 class=requirements template=system-requirements language=en contract=0000000000000000000000000000000000000000000000000000000000000000 digest-version=3 -->
-# Aster remote monitoring capability requirements
+---
+document_kit:
+  profile: xdesign-sysml-docs@2.0.0
+  class: requirements
+  template: system-requirements
+  language: en
+  contract_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  digest_version: "4"
+status: proposed
+revision: "1"
+model_sources:
+  - mbse/model/pulsecore.sysml
+trace:
+  architecture:
+    - docs/architecture/pulsecore-overview.md#B01
+  verification:
+    - docs/verification/pulsecore-verification.md#V01
+---
 
-> Status: fictional-example | Revision: 1 | Model sources: `mbse/model/example.sysml`
+# PulseCore Backend System Requirements
 
-<a id="R100"></a>
+> Related: [Goals & Non-Goals](#R01) | [Requirements](#R02) | [Acceptance Conditions](#R03)
 
-## 1. Purpose and scope
+<a id="R01"></a>
 
-**System boundary:** The capability includes local sensing, buffering, and remote reading; irrigation control and long-term analytics are separate systems.
+## 1. Goals, Scope and Non-Goals
 
-<!-- document-kit:content:purpose:start -->
-Aster introduces a new remote monitoring capability for a greenhouse that previously used manual readings. The goal is continuous visibility, not a narrow change to an existing interface.
-<!-- document-kit:content:purpose:end -->
+<!-- document-kit:content:scope:start -->
+`PulseCore` delivers a standalone C++17 neural-network compiler and heterogeneous runtime supporting both on-board ARM64 JIT and server-side x86_64 offline AOT compilation.
 
-<a id="R101"></a>
+**Explicit Non-Goals**
 
-## 2. Requirements
+- **No quantization or PTQ calibration:** Upstream tooling owns quantization; `PulseCore` compiles and runs pre-quantized and floating-point models as supplied.
+- **No silent CPU fallback:** Operators unsupported on the target NPU must fail fast unless explicitly assigned by the caller.
+<!-- document-kit:content:scope:end -->
 
-**Normative statements:** Provide 60-second sampling, UTC timestamps, ten-reading outage history, latest-reading queries, and explicit invalid-data rejection.
+<a id="R02"></a>
 
-**Rationale:** Operators need trustworthy current conditions and a small outage history without turning the hub into a control or analytics platform.
+## 2. Delivery Targets and Requirements
 
 <!-- document-kit:content:requirements:start -->
-The capability shall sample once per minute, retain the latest ten valid readings during connectivity loss, and expose current and recent values to an authorized controller.
+| ID | Requirement | Rationale |
+| --- | --- | --- |
+| `REQ-01` | Support `ONNX`, `Safetensors`, and `GGUF` inputs with declarative schema, symbolic shape, and target dtype verification prior to scheduling. | Eliminates implicit trust in malformed upstream models and catches unsupported dtypes with actionable diagnostics. |
+| `REQ-02` | Execute dynamic shapes (`SymDim`) and `If/Else` branches lazily, reusing shared `.pwpk` weights and cached `.pmc` microcode across matching shapes. | Prevents redundant compilation latency and storage bloat from static multi-batch copies. |
+| `REQ-03` | Produce byte-identical `.pmc`/`.pwpk` artifacts between x86_64 AOT and ARM64 JIT builds, with safe version negotiation on upgrade. | Enables seamless server pre-compilation and crash-safe on-board cache hits. |
+| `REQ-04` | Isolate all chip-private capabilities, dtype matrices, encoding, and driver calls behind versioned SoC plugins. | Keeps common compiler and runtime layers unchanged when onboarding new SoC generations. |
 <!-- document-kit:content:requirements:end -->
 
-<a id="R102"></a>
+<a id="R03"></a>
 
-## 3. Acceptance conditions
-
-**Measurable conditions:** From empty history and fake UTC T0 = 2026-01-01T00:00:00Z, inject value 20.0+(n-1)/10 at T0+60n seconds, n=1..60. Require all 59 adjacent intervals to be 60±0.1 seconds, all timestamps to equal T0+60n in UTC, and 60 accepted samples in the hour. Disconnect after tick 58 and reconnect just after tick 60 while collection continues; authorized latest/history queries after reconnection must return latest 25.9 at 2026-01-01T01:00:00Z and ordered samples n=51..60 (25.0..25.9) with original timestamps. In an independent reset case inject NaN at T0+60; reject it and return NOT_READY with empty history.
-
-**Verification method:** Drive the declared schedule with a fake UTC clock and scripted probe; record each accepted tick and compare exact timestamp, cadence and total count. Inspect the retained history and authorized latest/history responses after reconnection, then separately test invalid rejection from a reset state. All criteria remain unexecuted.
+## 3. Measurable Acceptance Conditions
 
 <!-- document-kit:content:acceptance:start -->
-Capability acceptance combines a scheduled sampling demonstration, an outage demonstration, and an authorized-query demonstration with measurable outputs.
+| Requirement | Measurable Acceptance Condition | Planned Verification |
+| --- | --- | --- |
+| `REQ-01` | 100% of malformed schema, shape-mismatch, and illegal-dtype negative fixtures reject at Gates 1–3 with structured op diagnostics. | `VER-IR-02`, `VER-IR-03` (`docs/verification/pulsecore-verification.md#V03`) |
+| `REQ-02` | Untaken `If/Else` branches incur 0 compile calls and 0 device bytes; repeated concrete shapes achieve cache hit without entering Stages 5–7. | `VER-DYN-01` (`docs/verification/pulsecore-verification.md#V03`) |
+| `REQ-03` | SHA-256 digests of x86_64 AOT and ARM64 JIT artifacts match 100% bit-for-bit; incompatible major cache files recompile online and fail fast in AOT-only mode. | `VER-CACHE-01` (`docs/verification/pulsecore-verification.md#V03`) |
+| `REQ-04` | Static include/symbol audit confirms zero vendor SDK headers or SoC constants inside `include/pulse/` and `src/internal/`. | `VER-IR-01` (`docs/verification/pulsecore-verification.md#V03`) |
 <!-- document-kit:content:acceptance:end -->
-
-<a id="R103"></a>
-
-## 4. Model and design trace
-
-**Model elements:** Example::Sensor, Example::Controller, and Example::WeatherService identify the new capability's participants.
-
-**Design links:** Aster system-context and reading-pipeline designs own realization; the requirements retain only their observable goals and constraints.
-
-<!-- document-kit:content:trace:start -->
-The new capability decomposes into context, composition, interaction, data, operation, and verification artifacts rather than duplicating those details here.
-<!-- document-kit:content:trace:end -->
-
-<a id="R104"></a>
-
-## 5. Status and limits
-
-**Unresolved items:** Controller enrollment, credential management, long-term storage, and actuator safety are outside this worked capability example.
-
-<!-- document-kit:content:limits:start -->
-Enrollment, authorization mechanics, multi-year retention, and actuator safety requirements need separate analysis before a real capability is approved.
-<!-- document-kit:content:limits:end -->

@@ -5,7 +5,7 @@ from pathlib import Path
 from mcp import ClientSession,StdioServerParameters
 from mcp.client.stdio import stdio_client
 from _faults import fault
-from _bilingual_support import KIT,CACHE,EVIDENCE,fixture_for,materialize,snapshot,temporary_directory,write_json
+from _bilingual_support import DISTRIBUTION,KIT,CACHE,EVIDENCE,fixture_for,materialize,snapshot,temporary_directory,write_json
 from xdesign_doc_kit import core,DocumentKitError
 
 
@@ -13,7 +13,7 @@ class BilingualFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_bdk05_new_root_failure_integrity_and_publication(self):
         contract=core.get_contract(KIT);entry=next(x for x in contract['catalog']['entries'] if x['template_id']=='generic-api-design')
         records=[]
-        env={**os.environ,'PYTHONPATH':str(KIT),'PYTHONDONTWRITEBYTECODE':'1','TMPDIR':str(CACHE)}
+        env={**os.environ,'PYTHONPATH':str(DISTRIBUTION),'PYTHONDONTWRITEBYTECODE':'1','TMPDIR':str(CACHE)}
         for language in ('en','zh-CN'):
             for mode in ('pack-read','model-read','staging','page-publish','orphan','unknown-cleanup'):
                 with self.subTest(language=language,mode=mode),temporary_directory() as d:
@@ -27,13 +27,13 @@ class BilingualFailureTests(unittest.IsolatedAsyncioTestCase):
                     except DocumentKitError as e:py=e.as_dict()
                     else:self.fail('Injected failure did not reject')
                     payload=root/'payload.json';write_json(payload,{k:f[k] for k in ('metadata','sections')})
-                    cli_command=[sys.executable,str(KIT/'tests/_fault_driver.py'),mode,'cli','create-document',
+                    cli_command=[sys.executable,str(DISTRIBUTION/'tests/_fault_driver.py'),mode,'cli','create-document',
                                  '--profile-root',str(KIT),'--target-root',str(projects[1]),'--class',f['document_class'],
                                  '--name',f['name'],'--layer',f['layer'],'--template-id',f['template_id'],'--language',language,'--input',str(payload)]
                     result=subprocess.run(cli_command,env=env,capture_output=True,text=True,timeout=90)
                     self.assertEqual(result.returncode,1,result.stdout+result.stderr)
                     cli=json.loads(result.stdout)
-                    server=StdioServerParameters(command=sys.executable,args=[str(KIT/'tests/_fault_driver.py'),mode,'mcp',
+                    server=StdioServerParameters(command=sys.executable,args=[str(DISTRIBUTION/'tests/_fault_driver.py'),mode,'mcp',
                         '--project-root',str(projects[2]),'--profile',str(KIT)],env=env)
                     async with stdio_client(server) as (read,write),ClientSession(read,write) as client:
                         await client.initialize();response=await client.call_tool('create_document',args)

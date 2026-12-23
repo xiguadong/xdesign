@@ -17,6 +17,7 @@ from .io_boundary import LAUNCH_PIN, CURRENT, phase, published, annotate
 def preflight(
     operation,
     *,
+    schema_version=None,
     document_class=None,
     name=None,
     layer=None,
@@ -52,40 +53,64 @@ def preflight(
         ):
             raise _error("unknown-template", "Malformed template ID")
     if operation == "create_document":
-        if not isinstance(metadata, dict) or set(metadata) != {
-            "title",
-            "status",
-            "revision",
-            "model_sources",
-        }:
-            raise _error(
-                "missing-metadata",
-                "Metadata needs title, status, revision, and model_sources",
-                "DOC-002",
-            )
-        if any(
-            not isinstance(metadata[k], str) for k in ("title", "status", "revision")
-        ) or not isinstance(metadata["model_sources"], list):
-            raise _error("missing-metadata", "Metadata types are invalid", "DOC-002")
-        if not isinstance(sections, dict):
-            raise _error("invalid-request", "sections must be an object")
-        for key, section in sections.items():
-            if (
-                not isinstance(key, str)
-                or not isinstance(section, dict)
-                or set(section) != {"anchor", "content", "fields"}
-                or not isinstance(section["anchor"], str)
-                or not isinstance(section["content"], str)
-                or not isinstance(section["fields"], dict)
-                or any(
-                    not isinstance(k, str) or not isinstance(v, str)
-                    for k, v in section["fields"].items()
-                )
-            ):
+        if schema_version == "2.0":
+            from .v2 import validate_v2_metadata
+            validate_v2_metadata(metadata)
+            if not isinstance(sections, dict):
+                raise _error("invalid-request", "sections must be an object")
+            for key, section in sections.items():
+                if (
+                    not isinstance(key, str)
+                    or not isinstance(section, dict)
+                    or not {"anchor", "content"}.issubset(section)
+                    or not set(section).issubset({"anchor", "content", "fields"})
+                    or not isinstance(section["anchor"], str)
+                    or not isinstance(section["content"], str)
+                ):
+                    raise _error(
+                        "invalid-request",
+                        "Each schema 2.0 section needs anchor and content",
+                    )
+                if section.get("fields"):
+                    raise _error(
+                        "invalid-request",
+                        "Schema 2.0 sections forbid body form fields; move metadata to frontmatter",
+                    )
+        else:
+            if not isinstance(metadata, dict) or set(metadata) != {
+                "title",
+                "status",
+                "revision",
+                "model_sources",
+            }:
                 raise _error(
-                    "invalid-request",
-                    "Each section needs anchor, content, and a string field map",
+                    "missing-metadata",
+                    "Metadata needs title, status, revision, and model_sources",
+                    "DOC-002",
                 )
+            if any(
+                not isinstance(metadata[k], str) for k in ("title", "status", "revision")
+            ) or not isinstance(metadata["model_sources"], list):
+                raise _error("missing-metadata", "Metadata types are invalid", "DOC-002")
+            if not isinstance(sections, dict):
+                raise _error("invalid-request", "sections must be an object")
+            for key, section in sections.items():
+                if (
+                    not isinstance(key, str)
+                    or not isinstance(section, dict)
+                    or set(section) != {"anchor", "content", "fields"}
+                    or not isinstance(section["anchor"], str)
+                    or not isinstance(section["content"], str)
+                    or not isinstance(section["fields"], dict)
+                    or any(
+                        not isinstance(k, str) or not isinstance(v, str)
+                        for k, v in section["fields"].items()
+                    )
+                ):
+                    raise _error(
+                        "invalid-request",
+                        "Each section needs anchor, content, and a string field map",
+                    )
     if operation in ("update_section", "attach_figure"):
         if (
             not isinstance(section_key, str)
@@ -109,7 +134,7 @@ def preflight(
         ):
             raise _error("invalid-request", "content and fields have invalid types")
     if operation == "attach_figure":
-        required = {
+        legacy_required = {
             "asset",
             "title",
             "Question",
@@ -119,15 +144,27 @@ def preflight(
             "Reading",
             "Limits",
         }
-        if (
-            not isinstance(figure, dict)
-            or set(figure) != required
-            or any(not isinstance(v, str) for v in figure.values())
-        ):
-            raise _error(
-                "invalid-request",
-                "Figure needs asset, title, and all six string fields",
-            )
+        if schema_version == "2.0":
+            if not isinstance(figure, dict):
+                raise _error("invalid-request", "Schema 2.0 figure must be an object")
+            if set(figure) == legacy_required and all(isinstance(v, str) for v in figure.values()):
+                pass
+            else:
+                if ("asset" in figure and figure["asset"] is not None) == ("mermaid" in figure and figure["mermaid"] is not None):
+                    raise _error("invalid-request", "Schema 2.0 figure requires exactly one of asset or mermaid")
+                for k in ("title", "caption", "model_view", "status", "limits"):
+                    if not isinstance(figure.get(k), str):
+                        raise _error("invalid-request", f"Schema 2.0 figure requires string field {k}")
+        else:
+            if (
+                not isinstance(figure, dict)
+                or set(figure) != legacy_required
+                or any(not isinstance(v, str) for v in figure.values())
+            ):
+                raise _error(
+                    "invalid-request",
+                    "Figure needs asset, title, and all six string fields",
+                )
         if concern is not None and not isinstance(concern, str):
             raise _error("invalid-request", "concern must be text or null")
         if decision is not None and (
@@ -189,8 +226,8 @@ def plan_parts(
 ):
     selection = request_selection(document_class, name, layer)
     contract = load(profile_root, expected)
-    if contract["profile"]["schema_version"] != "1.3" and language is not None:
-        raise _error("invalid-request", "Language selectors require schema 1.3")
+    if contract["profile"]["schema_version"] not in ("1.3", "2.0") and language is not None:
+        raise _error("invalid-request", "Language selectors require schema 1.3 or 2.0")
     relative = resolve(contract["profile"], selection)
     choice = select_template(contract, document_class, template_id, language)
     phase("route", relative)
@@ -222,7 +259,7 @@ def plan_document(
     exists = (target / relative).exists()
     digest = c._sha(c._read_project_file(target, relative)) if exists else None
     from .bilingual import figure_policy, language_result
-    return dict(
+    result = dict(
         ok=True,
         **c._identity(contract),
         **language_result(effective),
@@ -240,6 +277,12 @@ def plan_document(
         figure_block=figure_policy(contract, effective),
         semantic_review_required=True,
     )
+    if contract["profile"]["schema_version"] == "2.0":
+        result["optional_metadata"] = ["related_links", "trace", "diagrams"]
+        result["anti_scope"] = spec["anti_scope"]
+        result["design_questions"] = spec["design_questions"]
+        result["diagram_rules"] = contract["profile"]["diagram_rules"]
+    return result
 
 
 def anchors_and_findings(texts, focus=None):
@@ -528,6 +571,10 @@ def change_fields(source, spec, key, fields):
         raise _error("invalid-request", f"Unknown section key: {key}")
     if fields is None:
         return source
+    if "required_fields" not in section:
+        if fields:
+            raise _error("invalid-request", "Schema 2.0 sections do not use body form fields", "DOC-002")
+        return source
     if not set(fields).issubset(section["required_fields"]):
         raise _error("missing-field", f"Unexpected fields in {key}", "DOC-002")
     start, end = c._section_span(source, spec, key)
@@ -642,6 +689,34 @@ def attach_figure(
         )
         from .bilingual import assert_effective_language, figure_policy, language_result
         assert_effective_language(contract, effective, language)
+        if effective_contract["profile"]["schema_version"] == "2.0":
+            from .v2 import v2_attach_figure_transform
+            changed, figure_number = v2_attach_figure_transform(
+                source, target, relative, spec, effective, section_key, figure, concern=concern
+            )
+            validate_candidate(
+                target, contract, effective_contract, spec, effective, relative, changed, source
+            )
+            commit(profile_root, contract, expected_contract_sha256)
+            if c._sha(c._read_project_file(target, relative)) != expected_sha256:
+                raise _error("stale-document", "Document changed before commit")
+            data = changed.encode()
+            c._replace(target, relative, data)
+            phase("response", relative)
+            return dict(
+                ok=True,
+                **c._identity(contract),
+                **language_result(effective),
+                path=relative,
+                sha256=c._sha(data),
+                figure_number=figure_number,
+                effective_identity=effective,
+                route_selection=selection,
+                provenance_review_notes=[
+                    "Review rendered visual clarity, parallel-vs-sequential direction, and fidelity to the cited model view"
+                ],
+                semantic_review_required=True,
+            )
         if (
             decision is not None
             and effective_contract["profile"]["schema_version"] not in ("1.2", "1.3")
@@ -845,6 +920,7 @@ def check_documents(
     anchors, global_findings = anchors_and_findings(texts, focus)
     checked = []
     identities = {}
+    review_checklist = {}
     findings = []
 
     def included(path):
@@ -886,6 +962,13 @@ def check_documents(
                 known = c._model_files(target, effective_contract["profile"])
                 models.update(known)
                 identities[path] = effective
+                if effective_contract["profile"].get("schema_version") == "2.0":
+                    review_checklist[path] = {
+                        "template_id": effective["template_id"],
+                        "language": effective["language"],
+                        "anti_scope": spec["anti_scope"],
+                        "design_questions": spec["design_questions"],
+                    }
                 findings += managed_findings(
                     target, effective_contract, spec, effective, path, text, known
                 )
@@ -901,7 +984,9 @@ def check_documents(
                     raise
                 global_findings += error.diagnostics
         else:
-            if text.startswith("<!-- document-kit: profile="):
+            if text.startswith("<!-- document-kit: profile=") or (
+                text.startswith("---\n") and "\ndocument_kit:\n" in text[:400]
+            ):
                 global_findings.append(
                     diagnostic(
                         "DOC-002",
@@ -926,7 +1011,15 @@ def check_documents(
     ]
     if profile["schema_version"] == "1.3":
         unevaluated += ["Chinese scholarly engineering quality", "English semantic equivalence"]
-    return dict(
+    elif profile["schema_version"] == "2.0":
+        unevaluated += [
+            "Chinese engineering prose quality",
+            "English semantic equivalence",
+            "design_questions engineering depth",
+            "anti_scope boundary discipline",
+            "rendered diagram visual layout",
+        ]
+    result = dict(
         ok=not findings,
         **c._identity(contract),
         checked_paths=checked,
@@ -947,3 +1040,6 @@ def check_documents(
         semantic_review_required=True,
         unevaluated_checks=unevaluated,
     )
+    if profile["schema_version"] == "2.0":
+        result["design_review_checklist"] = review_checklist
+    return result

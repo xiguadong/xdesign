@@ -12,7 +12,7 @@ from unittest import mock
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from _bilingual_support import (
-    KIT, CACHE, EVIDENCE, assert_created_identity, companions, compare_created_bytes,
+    DISTRIBUTION, KIT, CACHE, EVIDENCE, assert_created_identity, companions, compare_created_bytes,
     fixture_for, materialize, selection, sha_bytes, snapshot, temporary_directory,
     updated_input, write_json,
 )
@@ -31,7 +31,7 @@ class BilingualTransportTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = temporary_directory()
         self.root = Path(self.tmp.name)
         self.transcript = []
-        self.env = {**os.environ, 'PYTHONPATH': str(KIT), 'PYTHONDONTWRITEBYTECODE': '1',
+        self.env = {**os.environ, 'PYTHONPATH': str(DISTRIBUTION), 'PYTHONDONTWRITEBYTECODE': '1',
                     'TMPDIR': str(CACHE)}
 
     def tearDown(self):

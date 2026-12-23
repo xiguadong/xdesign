@@ -74,7 +74,7 @@ pub(crate) fn classify(project: &Path, id: &str) -> Result<Cache, String> {
     if r.schema_version != 1
         || r.wish_id != id
         || r.run_id.is_empty()
-        || !["simple-flow", "wish-verify"].contains(&r.flow_id.as_str())
+        || !["simple-flow", "wish-verify", "dev-flow", "dev-flow-v2"].contains(&r.flow_id.as_str())
         || r.plan_uri != format!("{prefix}/plan.json")
         || r.work_uri != format!("{prefix}/work.json")
         || r.run_record_uri != format!("{prefix}/run.json")
@@ -102,7 +102,10 @@ pub(crate) fn classify(project: &Path, id: &str) -> Result<Cache, String> {
             return Err(ambiguous("legacy run identity differs"));
         }
         Ok(Cache::Legacy(r))
-    } else if r.wish_model_uri == format!("cache/wishes/{id}.sysml") {
+    } else if r.wish_model_uri == format!("cache/wishes/{id}.sysml")
+        || r.wish_model_uri == format!("cache/wishes/{id}.json")
+        || r.wish_model_uri == format!("cache/wishes/{id}.md")
+    {
         Ok(Cache::Persistent(r))
     } else {
         Err(ambiguous("unrecognized registry backend"))

@@ -100,6 +100,26 @@ fn simple_flow_file_plan_covers_the_source_and_test_inventory() {
         );
         declared.insert(path.to_owned());
     }
+    // The I24 signed-write authentication extension adds `src/auth/*` and its
+    // integration suite without rewriting the frozen SimpleFlow historical plan.
+    let auth_extension = fs::read_to_string("docs/interfaces/web-api.md").unwrap();
+    for path in [
+        "src/auth/mod.rs",
+        "src/auth/crypto.rs",
+        "src/auth/identity.rs",
+        "src/auth/envelope.rs",
+        "src/auth/store.rs",
+        "src/auth/target.rs",
+        "src/auth/client.rs",
+        "src/auth/cli.rs",
+        "tests/auth_signed_writes.rs",
+    ] {
+        assert!(
+            auth_extension.contains(path),
+            "extension file must be documented in I24 (docs/interfaces/web-api.md): {path}"
+        );
+        declared.insert(path.to_owned());
+    }
     let mut actual = BTreeSet::from(["Cargo.toml".to_owned()]);
     for directory in ["src", "tests", "tools/checks"] {
         let mut directories = vec![Path::new(directory).to_path_buf()];
@@ -113,8 +133,12 @@ fn simple_flow_file_plan_covers_the_source_and_test_inventory() {
                     Some("rs" | "py")
                 ) {
                     let owned = path.to_string_lossy().into_owned();
-                    // The wish-verify slice keeps its own file plan and sync test.
-                    if owned != "tests/wish_verify.rs" && !owned.starts_with("src/wish_verify/") {
+                    // The wish-verify and dev-flow slices keep their own inventories outside the frozen SimpleFlow slice.
+                    if owned != "tests/wish_verify.rs"
+                        && !owned.starts_with("src/wish_verify/")
+                        && owned != "tests/dev_flow.rs"
+                        && !owned.starts_with("src/dev_flow/")
+                    {
                         actual.insert(owned);
                     }
                 }

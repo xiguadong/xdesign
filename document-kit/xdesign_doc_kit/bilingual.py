@@ -73,7 +73,7 @@ def select_language(contract: Mapping[str, Any], value: Any) -> str:
 
 def assert_effective_language(contract: Mapping[str, Any], effective: Mapping[str, Any], value: Any) -> str | None:
     validate_language_syntax(value)
-    if effective["contract_digest_version"] != "3":
+    if effective["contract_digest_version"] not in ("3", "4"):
         if value is not None:
             raise _error("invalid-request", "A language assertion cannot be applied to a language-less historical page")
         return None
@@ -101,6 +101,13 @@ def figure_policy(contract: Mapping[str, Any], effective: Mapping[str, Any] | No
     result = dict(contract["profile"]["figure_block"])
     language = effective.get("language") if effective is not None else None
     if language is None:
+        return result
+    if contract["profile"].get("schema_version") == "2.0":
+        from .v2 import CAPTION_POLICY
+        policy = CAPTION_POLICY[language]
+        result["template"] = result["templates"][language]
+        result["figure_label"] = policy["figure_label"]
+        result["label_format"] = f"{policy['figure_label']} <section-id>-<ordinal>"
         return result
     labels = FIGURE_LABELS[language]
     result["template"] = result["templates"][language]

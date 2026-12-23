@@ -1,43 +1,24 @@
-# xdesign web
+# xdesign web (Wish SysML Board)
 
-The operator web page for the xdesign local store and stage CLI, shipped inside
-the `xdesign` executable.
+The embedded read-only **Wish SysML Board** for the local `xdesign` store and SysML v2 project model, shipped inside the `xdesign` executable.
+
+## Design boundary (Divide and Conquer)
+
+The web UI is intentionally a **pure read-only observability board**:
+- **Wish Board**: stage progression, syntactic/semantic checkpoint outcomes, retained evidence inspection, and each wish's vertical SysML trace slice (`mbse/wishes/*.sysml` → requirements → L1/L2 components → verification cases).
+- **SysML Model & RTM**: `DeliveryTarget` items, live filterable SysML requirements traceability matrix, `@CodeBinding`/`@TestBinding` status, and read-only `.sysml` source inspection (`GET /api/sysml`, `GET /api/sysml/file`).
+- **Rules & Flows**: read-only catalog of syntactic (discipline) and semantic (experience) checkpoints and flow topologies.
+- **Auth & Audit**: read-only view of project write-authentication policy (`local_unsigned` / `signed_required`), registered Ed25519 public keys (`owner` / `member`, `human` / `agent`), and the cryptographically verified signed mutation audit chain (`GET /api/auth/status`, `GET /api/auth/keys`, `GET /api/auth/audit`).
+
+Task scheduling and agent dispatch belong to external orchestration tools (such as Orca), and wish/gate/key mutations belong to the `xdesign` CLI (`init`, `next`, `check`, `identity`, `project auth`, `key`, `audit`, `target`, `whoami`). The browser UI intentionally omits agent handoff panels, wish-creation wizards, check-submission forms, and checkpoint CRUD editors. Existing HTTP API routes remain backward-compatible for CLI/test clients and enforce Ed25519 write signatures (`X-XDesign-Signature`) whenever `xdesign project auth init` has been enabled on the project store.
 
 ## Run
 
 ```sh
-cargo build --offline
-./target/debug/xdesign web
+cargo build --locked
+./target/debug/xdesign web --project-root /path/to/project
 # xdesign web listening on http://127.0.0.1:7788
 ```
 
-Options: `--host`, `--port` (`0` = ephemeral), `--open`, `--project-root`,
-`--store-root`. Run it from the project root you want to inspect; lifecycle
-actions then behave exactly like `xdesign init/next/check` in that checkout.
-
-There is no Node.js build step. Files under `web/assets/` are embedded at
-compile time by `web/server/build.rs`; rebuild the binary to pick up a page
-change. `web/SPEC.md` is the server/API/frontend contract.
-
-## Develop the page
-
-The server is the integration environment; a page-only loop is:
-
-```sh
-cargo build --offline
-./target/debug/xdesign web --port 7788
-# edit web/assets/* and rebuild to reload
-```
-
-When the API is unreachable (for example the assets are opened from a plain
-static file server) the page falls back to clearly-labelled read-only sample
-data so the visual design can still be reviewed; sample mode is also available
-on request with `?demo=1`. A reachable project with no wishes is a normal empty
-state: the page shows the real empty state and creating the first wish is
-enabled.
-
-## Layout
-
-- `assets/` — the page (HTML, CSS, JavaScript, SVG); all local, no CDN.
-- `server/` — embedded Rust module: HTTP layer and API assembly.
-- `SPEC.md` — contract; `README.md` — this file.
+Options: `--host`, `--port` (`0` = ephemeral), `--open`, `--project-root`, `--store-root`.
+No Node.js, npm, CDN, or external static server is required at runtime; `web/server/build.rs` embeds `web/assets/` directly into the binary.

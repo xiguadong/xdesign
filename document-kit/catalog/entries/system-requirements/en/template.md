@@ -1,50 +1,28 @@
-<!-- document-kit: profile={{profile_id}}@{{version}} class={{document_class}} template={{template_id}} language={{language}} contract={{contract_sha256}} digest-version={{contract_digest_version}} -->
+{{frontmatter}}
+
 # {{title}}
+{{related_links}}
 
-> Status: {{status}} | Revision: {{revision}} | Model sources: {{model_sources}}
+<a id="{{section_id:scope}}"></a>
 
-<a id="{{section_id:purpose}}"></a>
+## 1. Goals, Scope and Non-Goals
 
-## 1. Purpose and scope
-
-**System boundary:** {{field:system_boundary}}
-
-{{content:purpose}}
+<!-- document-kit:content:scope:start -->
+{{content:scope}}
+<!-- document-kit:content:scope:end -->
 
 <a id="{{section_id:requirements}}"></a>
 
-## 2. Requirements
+## 2. Delivery Targets and Requirements
 
-**Normative statements:** {{field:normative_statements}}
-
-**Rationale:** {{field:rationale}}
-
+<!-- document-kit:content:requirements:start -->
 {{content:requirements}}
+<!-- document-kit:content:requirements:end -->
 
 <a id="{{section_id:acceptance}}"></a>
 
-## 3. Acceptance conditions
+## 3. Measurable Acceptance Conditions
 
-**Measurable conditions:** {{field:measurable_conditions}}
-
-**Verification method:** {{field:verification_method}}
-
+<!-- document-kit:content:acceptance:start -->
 {{content:acceptance}}
-
-<a id="{{section_id:trace}}"></a>
-
-## 4. Model and design trace
-
-**Model elements:** {{field:model_elements}}
-
-**Design links:** {{field:design_links}}
-
-{{content:trace}}
-
-<a id="{{section_id:limits}}"></a>
-
-## 5. Status and limits
-
-**Unresolved items:** {{field:unresolved_items}}
-
-{{content:limits}}
+<!-- document-kit:content:acceptance:end -->

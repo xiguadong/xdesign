@@ -906,6 +906,18 @@ def select_template(contract: Mapping[str, Any], document_class: str,
     if entry["document_class"] != document_class:
         raise _error("template-class-mismatch", f"Template {template_id} belongs to {entry['document_class']}")
     class_spec = classes[document_class]
+    if profile.get("schema_version") == "2.0":
+        from .bilingual import select_language
+        from .v2 import CAPTION_POLICY
+        selected_language = select_language(contract, language)
+        variant = entry["variants"][selected_language]
+        path = variant["resources"]["template"]
+        spec = {**class_spec, **{key: value for key, value in entry.items() if key != "variants"}, **variant,
+                "document_class": document_class, "language": selected_language, "view_concerns": [],
+                "_template_text": contract["resources"][path].decode("utf-8"), "_entry": entry,
+                "_variant": variant, "_caption_policy": CAPTION_POLICY[selected_language]}
+        effective = identity(contract, document_class, template_id, selected_language)
+        return {"spec": spec, "effective_identity": effective}
     if profile.get("schema_version") == "1.3":
         from .bilingual import FIGURE_LABELS, select_language
         selected_language = select_language(contract, language)

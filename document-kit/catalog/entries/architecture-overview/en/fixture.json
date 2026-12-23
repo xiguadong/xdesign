@@ -1,0 +1,87 @@
+{
+  "profile_id": "xdesign-sysml-docs",
+  "version": "2.0.0",
+  "contract_digest_version": "4",
+  "language": "en",
+  "document_class": "architecture",
+  "name": "pulsecore-overview",
+  "template_id": "architecture-overview",
+  "metadata": {
+    "title": "PulseCore Backend Architecture Overview",
+    "status": "designed-only",
+    "revision": "1",
+    "model_sources": [
+      "mbse/model/pulsecore.sysml"
+    ],
+    "related_links": [
+      {
+        "label": "Overview",
+        "target": "#B01"
+      },
+      {
+        "label": "Layered Architecture",
+        "target": "#B02"
+      },
+      {
+        "label": "Design Principles",
+        "target": "#B03"
+      },
+      {
+        "label": "Further Reading",
+        "target": "#B04"
+      }
+    ],
+    "trace": {
+      "requirements": [
+        "docs/requirements/pulsecore-requirements.md#R01"
+      ],
+      "verification": [
+        "docs/verification/pulsecore-verification.md#V01"
+      ]
+    },
+    "diagrams": [
+      {
+        "id": "B01-1",
+        "kind": "mermaid",
+        "concern": "system-io-overview",
+        "model_view": "PulseCoreModel::PulseCoreSystem",
+        "status": "designed-only",
+        "limits": "Conceptual I/O boundary; excludes binary header layouts and runtime benchmarks."
+      },
+      {
+        "id": "B02-1",
+        "kind": "mermaid",
+        "concern": "layered-architecture",
+        "model_view": "PulseCoreModel::PulseCoreSystem",
+        "status": "designed-only",
+        "limits": "Logical four-layer separation; concrete CMake targets live in module design."
+      }
+    ]
+  },
+  "sections": {
+    "overview": {
+      "anchor": "B01",
+      "content": "`PulseCore` is a portable C++17 neural-network compiler and standalone heterogeneous runtime targeting edge NPU SoCs without legacy monolithic runtime wrappers. Its boundary splits cleanly into **Input -> PulseCore -> Output**:\n\n**Inputs (mainstream model formats, explicitly no quantization)**\n\n- Accepts `ONNX`, `Safetensors` (zero-copy `mmap`), and `GGUF` models together with runtime dynamic input tensors.\n- **Explicit Non-Goal — No Quantization:** `PulseCore` performs zero post-training quantization (PTQ) or calibration; models compile and run strictly in the quantized or floating-point precision declared by the input.\n\n**PulseCore Core (compile, execute, tune, and observe)**\n\n- **On-Board JIT & Execution:** Compiles and executes directly on ARM64 target boards with zero Python dependencies, automatically persisting compiled microcode to local cache so repeated shapes take the cache-hit path.\n- **Server Offline AOT:** Reuses the exact same C++17 core on x86_64 hosts to cross-compile bit-identical artifacts for thin board deployment.\n- **Dynamic Graphs & Built-in Trace:** Natively handles symbolic shapes (`SymDim`) and lazy `If/Else` branches, with built-in performance timelines and per-layer numerical bisection.\n\n**Outputs**\n\n- Direct hardware inference output tensors, reusable versioned cache artifacts (`.pmc` microcode + shared `.pwpk` weights), and performance/accuracy trace reports.\n\n```mermaid\nflowchart LR\n    classDef input fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef core fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef output fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    subgraph INPUT[\"Input (No Quantization / No PTQ)\"]\n        IN_ONNX[\"ONNX / Safetensors / GGUF<br/>Pre-Quantized or Float\"]:::input\n        IN_TENSOR[\"Runtime Input Tensors<br/>Dynamic Shapes & Conditions\"]:::input\n    end\n\n    subgraph CORE[\"PulseCore (Portable C++17)\"]\n        C_COMP[\"Dynamic Compiler & Schedule DSL<br/>Multi-Chip Plugins\"]:::core\n        C_AOT[\"Server Offline AOT (x86_64)\"]:::core\n        C_JIT[\"Board JIT & Runtime (ARM64)\"]:::core\n        C_COMP --> C_AOT\n        C_COMP --> C_JIT\n    end\n\n    subgraph OUTPUT[\"Output\"]\n        OUT_ART[\"Reusable Artifacts<br/>.pmc + Shared .pwpk\"]:::output\n        OUT_RES[\"Inference Output Tensors\"]:::output\n        OUT_TR[\"Perf & Accuracy Trace\"]:::output\n    end\n\n    IN_ONNX --> C_COMP\n    IN_TENSOR --> C_JIT\n    C_AOT --> OUT_ART\n    C_JIT <--> OUT_ART\n    C_JIT --> OUT_RES\n    C_JIT -.-> OUT_TR\n```\n\n> **Figure B01-1 — PulseCore Input, Core, and Output Overview:** Pre-quantized or float models (with no PTQ) flow through one shared C++17 dynamic compiler into either x86_64 offline AOT or ARM64 on-board JIT/runtime, producing reusable cache files, inference tensors, and trace reports.\n\n### 1.1 Compilation and Execution Modes\n\n| Mode | Host Environment | Typical Entrypoints | Cache Interaction |\n| --- | --- | --- | --- |\n| **On-Board JIT & Run** | ARM64 board (zero Python) | C/C++17 API, `pulse-run --jit` | First compile populates local `.pmc`/`.pwpk` cache; subsequent matching shapes hit cache and skip NPU compilation. |\n| **Server Offline AOT** | x86_64 server | `pulse-compile`, C/C++17 API | Cross-compiles bit-identical `.pmc`/`.pwpk` + manifest offline; board deploys a thin runtime library and runs directly via cache hit. |"
+    },
+    "architecture": {
+      "anchor": "B02",
+      "content": "`PulseCore` separates into four horizontal layers—parallel user entrypoints at the top, a sequential chip-agnostic compiler core and standalone runtime in the middle, and parallel target plugins at the bottom:\n\n```mermaid\nflowchart TB\n    classDef entry fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef core fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef cache fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n    classDef spi fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065\n\n    subgraph L1[\"1. User Entrypoints (Parallel)\"]\n        E_API[\"C / C++17 Public API\"]:::entry\n        E_CLI[\"CLI (pulse-compile / pulse-run)\"]:::entry\n        E_PLUG[\"Framework Backend Plugin\"]:::entry\n    end\n\n    subgraph L2[\"2. Chip-Agnostic Compiler Core (Sequential)\"]\n        C_FE[\"Model Importers & IrVerifier\"]:::core\n        C_IR[\"Dynamic Shape, Lazy If/Else & Arena\"]:::core\n        C_NPU[\"Schedule DSL & Multi-EU Optimizer\"]:::core\n        C_FE --> C_IR --> C_NPU\n    end\n\n    subgraph L3[\"3. Cache & Standalone Runtime (Sequential)\"]\n        R_CACHE[\"Versioned Microcode Cache (.pmc/.pwpk)\"]:::cache\n        R_EXEC[\"Standalone Hetero Runtime (NPU/DSP/CPU)\"]:::core\n        R_CACHE --> R_EXEC\n    end\n\n    subgraph L4[\"4. Target SoC Plugins (Parallel)\"]\n        P_V1[\"SoC-A Plugin (Primary)\"]:::spi\n        P_V2[\"SoC-B Plugin (Reserved)\"]:::spi\n    end\n\n    E_API & E_CLI & E_PLUG --> C_FE\n    C_IR -->|\"Cache Hit\"| R_CACHE\n    C_NPU -->|\"Target Codegen\"| R_CACHE\n    R_EXEC --> P_V1 & P_V2\n```\n\n> **Figure B02-1 — PulseCore Four-Layer Architecture:** Parallel entrypoints enter a vertical chip-agnostic compiler and runtime pipeline (with a cache-hit bypass around NPU optimization) and delegate chip-private encoding and hardware submission to parallel SoC plugins.\n\n| Subsystem | Core Responsibility | Owning Specification |\n| --- | --- | --- |\n| **Public Entrypoints** | Stable C11 ABI, header-only C++17 RAII wrapper, and split compile/run CLIs; hides all internal IR and vendor SDK symbols. | `docs/interfaces/artifact-protocol.md#I01` |\n| **Importers & PulseIR** | Parse ONNX/Safetensors/GGUF into `PulseIR` and enforce schema/shape checks via `OpRegistry` before any optimization runs. | `docs/design/pulseir-opset.md#D01` |\n| **Dynamic Planner & Cache** | Resolve concrete shapes and active `If/Else` regions, plan zero-copy arena offsets, and look up versioned `.pmc` cache entries. | `docs/architecture/pulsecore-pipeline.md#C01` |\n| **Schedule DSL & NPU Core** | Drive on-chip fusion, multi-axis tiling, OCM allocation, and multi-EU scheduling strictly from plugin capability descriptors. | `docs/architecture/pulsecore-pipeline.md#C02` |\n| **Target SoC Plugins** | Isolate chip capability tables, `TargetOpRegistry` dtype matrices, microcode encoding, and thin device submission HALs. | `docs/interfaces/artifact-protocol.md#I02` |\n\n### 2.1 Hard Isolation Boundaries\n\n1. **Zero chip hardcoding in common layers:** Stages 1–6, dynamic arena planning, generic `.pmc`/`.pwpk` envelopes, and the runtime never hardcode SoC constants or vendor headers.\n2. **Symmetric plugin extension:** Adding a new SoC registers one plugin implementing capabilities, target op checks, codegen, and device HAL without modifying common code.\n3. **Physical public/internal wall:** Public headers expose opaque handles only; `PulseIR`, passes, and vendor drivers remain link-hidden internals.\n4. **Zero Python on board:** The entire compile/run chain is portable C++17, and the runtime library links independently for thin AOT deployments."
+    },
+    "principles": {
+      "anchor": "B03",
+      "content": "1. **Pure backend scope with explicit default NPU placement:** Leave quantization upstream and assign operators to NPU by default—forbid silent CPU fallbacks that hide severe latency regressions.\n2. **Never assume upstream models are valid:** Every importer exits through declarative `OpRegistry` and `TargetOpRegistry` gates before optimization or code generation.\n3. **Split execution by frequency and share weights across shapes:** Run shape-independent parsing and weight packing once at load time, keep per-request planning minimal, and trigger NPU compilation only on cache misses.\n4. **Separate scheduling policy from compiler mechanism:** Encode default and model-specific schedules via Schedule DSL rather than scattering model heuristics inside core passes."
+    },
+    "reading": {
+      "anchor": "B04",
+      "content": "- **Compiler pipeline & IR stages:** `docs/architecture/pulsecore-pipeline.md#C01` (Compiler Pipeline)\n- **IR, OpSpec & anti-pollution module boundaries:** `docs/design/pulseir-opset.md#D01` (PulseIR Core & OpRegistry)\n- **Container format & plugin ABI protocol:** `docs/interfaces/artifact-protocol.md#I01` (Artifact & Plugin Protocol)\n- **Requirements & verification:** `docs/requirements/pulsecore-requirements.md#R01` and `docs/verification/pulsecore-verification.md#V01`"
+    }
+  },
+  "models": [
+    {
+      "pack": "catalog/shared/mixed/mbse/model/pulsecore.sysml",
+      "target": "mbse/model/pulsecore.sysml"
+    }
+  ],
+  "figures": [],
+  "expected_document": "catalog/entries/architecture-overview/en/example.md"
+}

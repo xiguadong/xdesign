@@ -16,15 +16,20 @@ use std::path::Path;
 pub const HELP: &str = "Usage: xdesign checkpoint list
        xdesign checkpoint show CHECKPOINT_ID
        xdesign checkpoint save --request FILE
+       xdesign checkpoint waive WISH_ID --reason TEXT [--remove-checkpoint CP]... [--remove-rule CP:RULE]... [--relax-policy CP]... --out FILE
+       xdesign checkpoint sync WISH_ID --checks FILE [--human-waiver FILE]
 
 Manage the project checkpoint library at checkpoints/library.json. list prints the
 effective built-in plus user library; show prints one full entry; save creates or
-updates a user entry (version + 1, previous snapshot kept in history). Built-in
-checkpoint ids are read-only. The save request is strict JSON with the entry fields
-(checkpoint_id, title, description, kind, tags, rules, inputs, executor, criteria,
-judges) and an optional create_script: \"scaffold\" that writes a deterministic
-checker script under checkpoints/scripts/. Exit codes: 0 success, 2 invalid
-request or definition, 1 internal failure. All output is one JSON object on stdout.";
+updates a user entry (version + 1, previous snapshot kept in history); sync
+monotonically tightens an active persistent run with updated rules from --checks
+FILE (removals or relaxations require a valid Ed25519 human-signed waiver file).
+Built-in checkpoint ids are read-only. The save request is strict JSON with the
+entry fields (checkpoint_id, title, description, kind, tags, rules, inputs, executor,
+criteria, judges, optional review_policy) and an optional create_script: \"scaffold\"
+that writes a deterministic checker script under checkpoints/scripts/. Exit codes:
+0 success, 2 invalid request or definition, 1 internal failure. All output is one
+JSON object on stdout.";
 
 /// Run the checkpoint command from the current working directory.
 pub fn dispatch(args: &[String]) -> (Value, i32) {
@@ -50,10 +55,62 @@ pub fn dispatch_at(root: &Path, args: &[String]) -> Result<Value, RsCheckpointEr
     {
         ["list"] => list_reply(root),
         ["show", checkpoint_id] => show_reply(root, checkpoint_id),
-        ["save", "--request", request_uri] => {
+        ["save", "--request", request_uri]
+        | ["save", "--request", request_uri, "--store-root", _]
+        | ["save", "--store-root", _, "--request", request_uri] => {
+            let store_root_override = args
+                .windows(2)
+                .find(|w| w[0] == "--store-root")
+                .map(|w| Path::new(w[1].as_str()));
             let request = read_request(root, request_uri)?;
+            let checkpoint_id = request.checkpoint_id.clone();
+            let store_root =
+                crate::storage::cli::resolve_store_root(root, store_root_override, false).ok();
+            let payload_bytes = serde_json::to_vec(&json!({
+                "checkpoint_id": checkpoint_id,
+                "request_uri": request_uri,
+            }))
+            .unwrap_or_default();
+            let pending_signer = match &store_root {
+                Some(sr) => crate::auth::cli::prepare_local_write_signature(
+                    sr,
+                    "checkpoint.save",
+                    &checkpoint_id,
+                    &payload_bytes,
+                    crate::auth::Role::Member,
+                    false,
+                )
+                .map_err(|e| RsCheckpointError::Request(e.to_string()))?,
+                None => None,
+            };
             let outcome = save(root, request)?;
-            Ok(save_reply(&outcome))
+            let mut reply = save_reply(&outcome);
+            if let (Some(sr), Some((_, signer))) = (&store_root, pending_signer) {
+                let seq = crate::auth::cli::commit_local_write_audit(
+                    sr,
+                    &signer,
+                    "accepted",
+                    json!({
+                        "checkpoint_id": outcome.checkpoint.checkpoint_id,
+                        "version": outcome.version,
+                    }),
+                )
+                .map_err(|e| RsCheckpointError::Internal(e.to_string()))?;
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("audit_seq".into(), json!(seq));
+                    obj.insert(
+                        "signed_by".into(),
+                        json!({
+                            "key_id": signer.key.key_id,
+                            "handle": signer.key.handle,
+                            "role": signer.key.role,
+                            "principal_kind": signer.key.principal_kind,
+                            "alg": signer.key.alg,
+                        }),
+                    );
+                }
+            }
+            Ok(reply)
         }
         _ => Err(RsCheckpointError::Request(format!(
             "invalid checkpoint arguments\n{HELP}"

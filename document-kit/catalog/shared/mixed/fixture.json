@@ -1,1105 +1,783 @@
 {
   "profile_id": "xdesign-sysml-docs",
-  "version": "1.3.0",
-  "contract_digest_version": "3",
+  "version": "2.0.0",
+  "contract_digest_version": "4",
   "documents": [
     {
-      "document_class": "requirements",
-      "name": "sensor-generic-requirements",
-      "layer": null,
-      "template_id": "generic-requirements",
+      "document_class": "architecture",
+      "name": "pulsecore-overview",
+      "template_id": "architecture-overview",
       "language": "en",
       "metadata": {
-        "title": "Aster sensor monitoring requirements",
-        "status": "fictional-example",
+        "title": "PulseCore Backend Architecture Overview",
+        "status": "designed-only",
         "revision": "1",
         "model_sources": [
-          "mbse/model/example.sysml"
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "Overview",
+            "target": "#B01"
+          },
+          {
+            "label": "Layered Architecture",
+            "target": "#B02"
+          },
+          {
+            "label": "Design Principles",
+            "target": "#B03"
+          },
+          {
+            "label": "Further Reading",
+            "target": "#B04"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements.md#R01"
+          ],
+          "verification": [
+            "docs/verification/pulsecore-verification.md#V01"
+          ]
+        },
+        "diagrams": [
+          {
+            "id": "B01-1",
+            "kind": "mermaid",
+            "concern": "system-io-overview",
+            "model_view": "PulseCoreModel::PulseCoreSystem",
+            "status": "designed-only",
+            "limits": "Conceptual I/O boundary; excludes binary header layouts and runtime benchmarks."
+          },
+          {
+            "id": "B02-1",
+            "kind": "mermaid",
+            "concern": "layered-architecture",
+            "model_view": "PulseCoreModel::PulseCoreSystem",
+            "status": "designed-only",
+            "limits": "Logical four-layer separation; concrete CMake targets live in module design."
+          }
         ]
       },
       "sections": {
-        "purpose": {
-          "anchor": "R100",
-          "content": "Aster is a fictional greenhouse sensor hub. The requirements cover periodic sampling and export of one temperature reading while leaving actuator control outside the product boundary.",
-          "fields": {
-            "system_boundary": "The Aster hub samples its local probe and exports readings; greenhouse actuators and weather prediction are external."
-          }
+        "overview": {
+          "anchor": "B01",
+          "content": "`PulseCore` is a portable C++17 neural-network compiler and standalone heterogeneous runtime targeting edge NPU SoCs without legacy monolithic runtime wrappers. Its boundary splits cleanly into **Input -> PulseCore -> Output**:\n\n**Inputs (mainstream model formats, explicitly no quantization)**\n\n- Accepts `ONNX`, `Safetensors` (zero-copy `mmap`), and `GGUF` models together with runtime dynamic input tensors.\n- **Explicit Non-Goal — No Quantization:** `PulseCore` performs zero post-training quantization (PTQ) or calibration; models compile and run strictly in the quantized or floating-point precision declared by the input.\n\n**PulseCore Core (compile, execute, tune, and observe)**\n\n- **On-Board JIT & Execution:** Compiles and executes directly on ARM64 target boards with zero Python dependencies, automatically persisting compiled microcode to local cache so repeated shapes take the cache-hit path.\n- **Server Offline AOT:** Reuses the exact same C++17 core on x86_64 hosts to cross-compile bit-identical artifacts for thin board deployment.\n- **Dynamic Graphs & Built-in Trace:** Natively handles symbolic shapes (`SymDim`) and lazy `If/Else` branches, with built-in performance timelines and per-layer numerical bisection.\n\n**Outputs**\n\n- Direct hardware inference output tensors, reusable versioned cache artifacts (`.pmc` microcode + shared `.pwpk` weights), and performance/accuracy trace reports.\n\n```mermaid\nflowchart LR\n    classDef input fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef core fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef output fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    subgraph INPUT[\"Input (No Quantization / No PTQ)\"]\n        IN_ONNX[\"ONNX / Safetensors / GGUF<br/>Pre-Quantized or Float\"]:::input\n        IN_TENSOR[\"Runtime Input Tensors<br/>Dynamic Shapes & Conditions\"]:::input\n    end\n\n    subgraph CORE[\"PulseCore (Portable C++17)\"]\n        C_COMP[\"Dynamic Compiler & Schedule DSL<br/>Multi-Chip Plugins\"]:::core\n        C_AOT[\"Server Offline AOT (x86_64)\"]:::core\n        C_JIT[\"Board JIT & Runtime (ARM64)\"]:::core\n        C_COMP --> C_AOT\n        C_COMP --> C_JIT\n    end\n\n    subgraph OUTPUT[\"Output\"]\n        OUT_ART[\"Reusable Artifacts<br/>.pmc + Shared .pwpk\"]:::output\n        OUT_RES[\"Inference Output Tensors\"]:::output\n        OUT_TR[\"Perf & Accuracy Trace\"]:::output\n    end\n\n    IN_ONNX --> C_COMP\n    IN_TENSOR --> C_JIT\n    C_AOT --> OUT_ART\n    C_JIT <--> OUT_ART\n    C_JIT --> OUT_RES\n    C_JIT -.-> OUT_TR\n```\n\n> **Figure B01-1 — PulseCore Input, Core, and Output Overview:** Pre-quantized or float models (with no PTQ) flow through one shared C++17 dynamic compiler into either x86_64 offline AOT or ARM64 on-board JIT/runtime, producing reusable cache files, inference tensors, and trace reports.\n\n### 1.1 Compilation and Execution Modes\n\n| Mode | Host Environment | Typical Entrypoints | Cache Interaction |\n| --- | --- | --- | --- |\n| **On-Board JIT & Run** | ARM64 board (zero Python) | C/C++17 API, `pulse-run --jit` | First compile populates local `.pmc`/`.pwpk` cache; subsequent matching shapes hit cache and skip NPU compilation. |\n| **Server Offline AOT** | x86_64 server | `pulse-compile`, C/C++17 API | Cross-compiles bit-identical `.pmc`/`.pwpk` + manifest offline; board deploys a thin runtime library and runs directly via cache hit. |"
         },
-        "requirements": {
-          "anchor": "R101",
-          "content": "The hub shall sample every 60 seconds, timestamp each sample in UTC, and export a reading only after validation. Timely delivery matters because irrigation decisions consume the data.",
-          "fields": {
-            "normative_statements": "Sample at 60-second intervals, record UTC timestamps, reject non-finite values, and preserve the latest valid reading during export outages.",
-            "rationale": "Predictable cadence and validated timestamps let the external controller compare independent sensor hubs without accepting corrupt readings."
-          }
+        "architecture": {
+          "anchor": "B02",
+          "content": "`PulseCore` separates into four horizontal layers—parallel user entrypoints at the top, a sequential chip-agnostic compiler core and standalone runtime in the middle, and parallel target plugins at the bottom:\n\n```mermaid\nflowchart TB\n    classDef entry fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef core fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef cache fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n    classDef spi fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065\n\n    subgraph L1[\"1. User Entrypoints (Parallel)\"]\n        E_API[\"C / C++17 Public API\"]:::entry\n        E_CLI[\"CLI (pulse-compile / pulse-run)\"]:::entry\n        E_PLUG[\"Framework Backend Plugin\"]:::entry\n    end\n\n    subgraph L2[\"2. Chip-Agnostic Compiler Core (Sequential)\"]\n        C_FE[\"Model Importers & IrVerifier\"]:::core\n        C_IR[\"Dynamic Shape, Lazy If/Else & Arena\"]:::core\n        C_NPU[\"Schedule DSL & Multi-EU Optimizer\"]:::core\n        C_FE --> C_IR --> C_NPU\n    end\n\n    subgraph L3[\"3. Cache & Standalone Runtime (Sequential)\"]\n        R_CACHE[\"Versioned Microcode Cache (.pmc/.pwpk)\"]:::cache\n        R_EXEC[\"Standalone Hetero Runtime (NPU/DSP/CPU)\"]:::core\n        R_CACHE --> R_EXEC\n    end\n\n    subgraph L4[\"4. Target SoC Plugins (Parallel)\"]\n        P_V1[\"SoC-A Plugin (Primary)\"]:::spi\n        P_V2[\"SoC-B Plugin (Reserved)\"]:::spi\n    end\n\n    E_API & E_CLI & E_PLUG --> C_FE\n    C_IR -->|\"Cache Hit\"| R_CACHE\n    C_NPU -->|\"Target Codegen\"| R_CACHE\n    R_EXEC --> P_V1 & P_V2\n```\n\n> **Figure B02-1 — PulseCore Four-Layer Architecture:** Parallel entrypoints enter a vertical chip-agnostic compiler and runtime pipeline (with a cache-hit bypass around NPU optimization) and delegate chip-private encoding and hardware submission to parallel SoC plugins.\n\n| Subsystem | Core Responsibility | Owning Specification |\n| --- | --- | --- |\n| **Public Entrypoints** | Stable C11 ABI, header-only C++17 RAII wrapper, and split compile/run CLIs; hides all internal IR and vendor SDK symbols. | `docs/interfaces/artifact-protocol.md#I01` |\n| **Importers & PulseIR** | Parse ONNX/Safetensors/GGUF into `PulseIR` and enforce schema/shape checks via `OpRegistry` before any optimization runs. | `docs/design/pulseir-opset.md#D01` |\n| **Dynamic Planner & Cache** | Resolve concrete shapes and active `If/Else` regions, plan zero-copy arena offsets, and look up versioned `.pmc` cache entries. | `docs/architecture/pulsecore-pipeline.md#C01` |\n| **Schedule DSL & NPU Core** | Drive on-chip fusion, multi-axis tiling, OCM allocation, and multi-EU scheduling strictly from plugin capability descriptors. | `docs/architecture/pulsecore-pipeline.md#C02` |\n| **Target SoC Plugins** | Isolate chip capability tables, `TargetOpRegistry` dtype matrices, microcode encoding, and thin device submission HALs. | `docs/interfaces/artifact-protocol.md#I02` |\n\n### 2.1 Hard Isolation Boundaries\n\n1. **Zero chip hardcoding in common layers:** Stages 1–6, dynamic arena planning, generic `.pmc`/`.pwpk` envelopes, and the runtime never hardcode SoC constants or vendor headers.\n2. **Symmetric plugin extension:** Adding a new SoC registers one plugin implementing capabilities, target op checks, codegen, and device HAL without modifying common code.\n3. **Physical public/internal wall:** Public headers expose opaque handles only; `PulseIR`, passes, and vendor drivers remain link-hidden internals.\n4. **Zero Python on board:** The entire compile/run chain is portable C++17, and the runtime library links independently for thin AOT deployments."
         },
-        "acceptance": {
-          "anchor": "R102",
-          "content": "All criteria below are planned for this fictional example. Cadence, invalid-input and outage cases run independently from an empty buffer at T0 = 2026-01-01T00:00:00Z; no result has been observed.",
-          "fields": {
-            "measurable_conditions": "Cadence case: inject 20.0+i/10 Celsius at T0+60(i+1) seconds for i=0..9; ten samples must have adjacent intervals 60±0.1 seconds and UTC timestamps exactly equal to those fake-clock instants. Invalid case: inject NaN at T0+60 seconds; reject it and retain empty history. Outage case: accept 20.0 at T0+60 seconds, disconnect export immediately afterwards until T0+180 seconds, and supply no further samples; local latest queries at T0+90 and T0+150 seconds must retain 20.0 and 2026-01-01T00:01:00Z.",
-            "verification_method": "Use a fake UTC clock, scripted probe and recorder. Compare every timestamp with T0+60(i+1), compare adjacent cadence intervals, inspect rejection and buffer state in the independent NaN case, and compare the value and original timestamp in both local outage queries. These are planned comparisons, not executed evidence."
-          }
+        "principles": {
+          "anchor": "B03",
+          "content": "1. **Pure backend scope with explicit default NPU placement:** Leave quantization upstream and assign operators to NPU by default—forbid silent CPU fallbacks that hide severe latency regressions.\n2. **Never assume upstream models are valid:** Every importer exits through declarative `OpRegistry` and `TargetOpRegistry` gates before optimization or code generation.\n3. **Split execution by frequency and share weights across shapes:** Run shape-independent parsing and weight packing once at load time, keep per-request planning minimal, and trigger NPU compilation only on cache misses.\n4. **Separate scheduling policy from compiler mechanism:** Encode default and model-specific schedules via Schedule DSL rather than scattering model heuristics inside core passes."
         },
-        "trace": {
-          "anchor": "R103",
-          "content": "Example::Sensor and Example::Controller identify the model participants for the sampling requirement and its intended sampling design.",
-          "fields": {
-            "model_elements": "Example::Sensor and Example::Controller provide the fictional source elements for the sampling requirement.",
-            "design_links": "The Aster reading-pipeline design owns validation and export behavior; no implementation result is asserted here."
-          }
-        },
-        "limits": {
-          "anchor": "R104",
-          "content": "Probe accuracy, hardware timing jitter, and security deployment settings are not specified by this small fictional requirements example.",
-          "fields": {
-            "unresolved_items": "Probe calibration limits, real scheduler jitter, authentication, and production retention remain for the actual project to decide."
-          }
+        "reading": {
+          "anchor": "B04",
+          "content": "- **Compiler pipeline & IR stages:** `docs/architecture/pulsecore-pipeline.md#C01` (Compiler Pipeline)\n- **IR, OpSpec & anti-pollution module boundaries:** `docs/design/pulseir-opset.md#D01` (PulseIR Core & OpRegistry)\n- **Container format & plugin ABI protocol:** `docs/interfaces/artifact-protocol.md#I01` (Artifact & Plugin Protocol)\n- **Requirements & verification:** `docs/requirements/pulsecore-requirements.md#R01` and `docs/verification/pulsecore-verification.md#V01`"
         }
       },
-      "expected_document": "catalog/entries/generic-requirements/en/example.md"
+      "expected_document": "catalog/entries/architecture-overview/en/example.md"
+    },
+    {
+      "document_class": "architecture",
+      "name": "pulsecore-overview-zh",
+      "template_id": "architecture-overview",
+      "language": "zh-CN",
+      "metadata": {
+        "title": "PulseCore 后端架构总览",
+        "status": "designed-only",
+        "revision": "1",
+        "model_sources": [
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "概述",
+            "target": "#B101"
+          },
+          {
+            "label": "整体分层架构",
+            "target": "#B102"
+          },
+          {
+            "label": "核心原则",
+            "target": "#B103"
+          },
+          {
+            "label": "延伸阅读",
+            "target": "#B104"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements-zh.md#R101"
+          ],
+          "verification": [
+            "docs/verification/pulsecore-verification-zh.md#V101"
+          ]
+        },
+        "diagrams": [
+          {
+            "id": "B101-1",
+            "kind": "mermaid",
+            "concern": "system-io-overview",
+            "model_view": "PulseCoreModel::PulseCoreSystem",
+            "status": "designed-only",
+            "limits": "概念级输入输出边界，不含二进制头布局与实测耗时。"
+          },
+          {
+            "id": "B102-1",
+            "kind": "mermaid",
+            "concern": "layered-architecture",
+            "model_view": "PulseCoreModel::PulseCoreSystem",
+            "status": "designed-only",
+            "limits": "四层逻辑分层视图，具体头文件与构建目标归属模块详细设计。"
+          }
+        ]
+      },
+      "sections": {
+        "overview": {
+          "anchor": "B101",
+          "content": "`PulseCore` 是一套基于便携 C++17 的纯后端 NPU 编译器与独立异构运行时，脱离传统整包推理引擎，面向多代边缘 NPU 芯片提供统一编译与执行能力。其边界按「**输入 → PulseCore 本身 → 输出**」划分如下：\n\n**输入（支持主流模型格式，明确不做量化）**\n\n- 支持直接导入 `ONNX`、`Safetensors`（零拷贝 `mmap`）与 `GGUF` 模型，并接收运行期动态输入张量；\n- **明确非目标（不做量化）：** 彻底剥离前端量化与 PTQ 校准，模型一律按输入自身声明的量化或浮点精度直接编译执行。\n\n**PulseCore 本身（编译、运行、调优与观测一体）**\n\n- **板端 JIT 编译与运行：** 在 ARM64 目标板端（零 Python 依赖）直接完成`首次编译`并驱动硬件执行，产物自动写入本地缓存，后续同形状请求直接`缓存命中`跳过编译；\n- **服务端离线编译（AOT）：** 在 x86_64 服务端复用同一套 C++17 核心完成交叉编译，导出与板端逐字节一致的可分发产物；\n- **动态图与内建 Trace：** 原生支持动态符号维度（`SymDim`）与 `If/Else` 惰性分支求值，并内建`性能 Trace` 与逐层`精度 Trace`。\n\n**输出**\n\n- 板端硬件推理输出张量、可复用缓存产物（`.pmc` 微码 + 共享 `.pwpk` 权重）以及性能/精度 Trace 报告。\n\n```mermaid\nflowchart LR\n    classDef input fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef core fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef output fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    subgraph INPUT[\"Input (No Quantization / No PTQ)\"]\n        IN_MODEL[\"ONNX / Safetensors / GGUF<br/>Pre-Quantized or Float\"]:::input\n        IN_TENSOR[\"Runtime Input Tensors<br/>Dynamic Shapes & Conditions\"]:::input\n    end\n\n    subgraph CORE[\"PulseCore (Portable C++17)\"]\n        C_COMP[\"Dynamic Compiler & Schedule DSL<br/>Multi-Chip Plugins\"]:::core\n        C_AOT[\"Server Offline AOT (x86_64)\"]:::core\n        C_JIT[\"Board JIT & Runtime (ARM64)\"]:::core\n        C_COMP --> C_AOT\n        C_COMP --> C_JIT\n    end\n\n    subgraph OUTPUT[\"Output\"]\n        OUT_ART[\"Reusable Artifacts<br/>.pmc + Shared .pwpk\"]:::output\n        OUT_RES[\"Inference Output Tensors\"]:::output\n        OUT_TR[\"Perf & Accuracy Trace\"]:::output\n    end\n\n    IN_MODEL --> C_COMP\n    IN_TENSOR --> C_JIT\n    C_AOT --> OUT_ART\n    C_JIT <--> OUT_ART\n    C_JIT --> OUT_RES\n    C_JIT -.-> OUT_TR\n```\n\n> **图 B101-1 — PulseCore 输入、核心能力与输出总览：** 上游已量化或浮点模型（不做量化）经统一 C++17 动态编译器进入服务端离线 AOT 或板端 JIT/运行时，输出推理结果、可复用缓存与 Trace 报告。\n\n### 1.1 两种编译运行模式（板端 JIT vs 服务端离线 AOT）\n\n| 模式 | 运行环境 | 典型入口 | 工作方式与缓存衔接 |\n| --- | --- | --- | --- |\n| **板端 JIT 与运行** | 目标开发板（ARM64，零 Python） | C/C++17 API、`pulse-run --jit` | 按实际输入形状触发`首次编译`并写入本地 `.pmc`/`.pwpk` 缓存；后续同形状请求直接`缓存命中`跳过编译。 |\n| **服务端离线编译（AOT）** | 服务器（x86_64） | `pulse-compile`、C/C++17 API | 提前离线交叉编译导出逐字节一致的产物与 Manifest；板端仅部署纯运行库即可通过`缓存命中`直接执行。 |"
+        },
+        "architecture": {
+          "anchor": "B102",
+          "content": "`PulseCore` 划分为四层主体结构：顶部为横向并行的对外入口，中间为纵向串联的芯片无关编译核心与独立运行时，底部为横向并行的多芯片目标插件：\n\n```mermaid\nflowchart TB\n    classDef entry fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef core fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef cache fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n    classDef spi fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065\n\n    subgraph L1[\"1. User Entrypoints (Parallel)\"]\n        E_API[\"C / C++17 Public API\"]:::entry\n        E_CLI[\"CLI (pulse-compile / pulse-run)\"]:::entry\n        E_PLUG[\"Framework Backend Plugin\"]:::entry\n    end\n\n    subgraph L2[\"2. Chip-Agnostic Compiler Core (Sequential)\"]\n        C_FE[\"Model Importers & IrVerifier\"]:::core\n        C_IR[\"Dynamic Shape, Lazy If/Else & Arena\"]:::core\n        C_NPU[\"Schedule DSL & Multi-EU Optimizer\"]:::core\n        C_FE --> C_IR --> C_NPU\n    end\n\n    subgraph L3[\"3. Cache & Standalone Runtime (Sequential)\"]\n        R_CACHE[\"Versioned Microcode Cache (.pmc/.pwpk)\"]:::cache\n        R_EXEC[\"Standalone Hetero Runtime (NPU/DSP/CPU)\"]:::core\n        R_CACHE --> R_EXEC\n    end\n\n    subgraph L4[\"4. Target SoC Plugins (Parallel)\"]\n        P_V1[\"SoC-A Plugin (Primary)\"]:::spi\n        P_V2[\"SoC-B Plugin (Reserved)\"]:::spi\n    end\n\n    E_API & E_CLI & E_PLUG --> C_FE\n    C_IR -->|\"Cache Hit\"| R_CACHE\n    C_NPU -->|\"Target Codegen\"| R_CACHE\n    R_EXEC --> P_V1 & P_V2\n```\n\n> **图 B102-1 — PulseCore 四层整体架构：** 顶部 3 类入口横向并行接入，中间编译核心与缓存/运行时自上而下顺序串联（缓存命中绕过 NPU 优化直达缓存加载），底层多芯片插件横向并行隔离各代硬件细节。\n\n| 核心模块 | 职责边界 | 归属文档 |\n| --- | --- | --- |\n| **对外入口层** | 提供稳定 C11 ABI、Header-only C++17 RAII 封装与分离式 CLI，彻底隐藏内部 IR 与厂商驱动符号。 | `docs/interfaces/artifact-protocol-zh.md#I101` |\n| **模型导入与 PulseIR** | 解析 ONNX/Safetensors/GGUF 为 `PulseIR`，并经 `OpRegistry` 强制校验算子 Schema 与形状一致性。 | `docs/design/pulseir-opset-zh.md#D101` |\n| **动态规划与缓存** | 按具体形状与命中分支物化执行计划、规划零拷贝 Arena 偏移并查询版本化 `.pmc` 缓存。 | `docs/architecture/pulsecore-pipeline-zh.md#C101` |\n| **Schedule DSL 与 NPU 优化** | 基于目标插件能力描述驱动片上融合、多轴切分、OCM 分配与多核流水排程。 | `docs/architecture/pulsecore-pipeline-zh.md#C102` |\n| **多芯片目标插件** | 隔离各芯片能力表、`TargetOpRegistry` 数制矩阵、微码编码与极薄硬件提交 HAL。 | `docs/interfaces/artifact-protocol-zh.md#I102` |\n\n### 2.1 四条硬隔离边界\n\n1. **通用层零芯片硬编码：** 编译核心、动态内存规划、通用容器外框与运行时严禁写死单芯片常量或厂商头文件。\n2. **对称插件扩展：** 接入新芯片只需注册新插件（提供能力描述、算子支持矩阵、编码与 HAL），通用层零改动。\n3. **对外接口与内部实现物理隔离：** 公共头文件仅暴露不透明句柄，彻底隐藏 `PulseIR` 与内部调度类。\n4. **板端零 Python：** 全链路便携 C++17，且编译库与纯运行库可物理拆分部署。"
+        },
+        "principles": {
+          "anchor": "B103",
+          "content": "1. **纯后端定位、默认全走 NPU：** 彻底剥离前端量化复杂度，默认全部算子下沉 NPU，严禁静默 CPU 回退掩盖性能劣化。\n2. **绝不假设输入模型合法：** 所有导入器出口强制通过 `OpRegistry` 与 `TargetOpRegistry` 校验门禁，把缺陷拦截在编译最前端。\n3. **按执行频次切分、跨形状共享权重：** 形状无关解析与权重打包在加载期只做一次，运行期仅对未命中子图触发 NPU 编译。\n4. **机制与调度策略分离：** 默认策略与重点模型 Recipe 均通过声明式 Schedule DSL 表达，避免启发式代码污染编译器内核。"
+        },
+        "reading": {
+          "anchor": "B104",
+          "content": "- **编译流水线与阶段机制：** `docs/architecture/pulsecore-pipeline-zh.md#C101`（编译流水线）\n- **IR、OpSpec 与反污染模块分层：** `docs/design/pulseir-opset-zh.md#D101`（PulseIR 与算子注册表）\n- **容器格式与插件接口协议：** `docs/interfaces/artifact-protocol-zh.md#I101`（产物容器与插件 SPI）\n- **系统需求与验证策略：** `docs/requirements/pulsecore-requirements-zh.md#R101` / `docs/verification/pulsecore-verification-zh.md#V101`"
+        }
+      },
+      "expected_document": "catalog/entries/architecture-overview/zh-CN/example.md"
+    },
+    {
+      "document_class": "architecture",
+      "name": "pulsecore-pipeline",
+      "template_id": "subsystem-pipeline",
+      "language": "en",
+      "metadata": {
+        "title": "PulseCore Compiler Pipeline Architecture",
+        "status": "designed-only",
+        "revision": "1",
+        "model_sources": [
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "Partitioning",
+            "target": "#C01"
+          },
+          {
+            "label": "Stage Mechanics & IRs",
+            "target": "#C02"
+          },
+          {
+            "label": "Verification Gates",
+            "target": "#C03"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements.md#R01"
+          ],
+          "design": [
+            "docs/design/pulseir-opset.md#D01"
+          ]
+        },
+        "diagrams": [
+          {
+            "id": "C01-1",
+            "kind": "mermaid",
+            "concern": "pipeline-stages",
+            "model_view": "PulseCoreModel::CompilerPipeline",
+            "status": "designed-only",
+            "limits": "Logical stage topology; concrete pass implementations live in module design."
+          }
+        ]
+      },
+      "sections": {
+        "design": {
+          "anchor": "C01",
+          "content": "The `PulseCore` compiler splits into three execution-frequency bands so dynamic-shape inference never repeats load-time work or cache-hit compilation:\n\n- **Load-time pipeline (Stages 1–3, once per model):** Parses input models, verifies operator schemas and target support, partitions `If/Else` regions, and packs shape-invariant weights once into `.pwpk`.\n- **Per-request dynamic planner (Stage 4, every request):** Specializes active regions for the concrete input shape, plans zero-copy `DeviceArena` offsets, and queries the versioned `.pmc` cache.\n- **Cache-miss NPU optimizer & codegen (Stages 5–7, miss only):** Runs Schedule DSL tiling, on-chip memory (OCM) allocation, multi-EU scheduling, and target plugin encoding only when no valid cache entry exists.\n\n```mermaid\nflowchart TB\n    classDef load fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef dyn fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef miss fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065\n    classDef cache fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    subgraph P_LOAD[\"Load Time (Once per Model)\"]\n        S1[\"Stage 1-2: Import, IrVerifier & Region Split\"]:::load\n        S3[\"Stage 3: Target Support Check & Shared .pwpk Pack\"]:::load\n        S1 --> S3\n    end\n\n    subgraph P_REQ[\"Per-Request (Dynamic Graph)\"]\n        S4[\"Stage 4: Concrete Shape, Arena & ExecPlanIR\"]:::dyn\n        KEY{\"Lookup .pmc Cache\"}:::cache\n        S4 --> KEY\n    end\n\n    subgraph P_MISS[\"First Compile Only (Cache Miss)\"]\n        S5[\"Stage 5-6: Schedule DSL, OCM & Multi-EU -> EuTaskIR\"]:::miss\n        S7[\"Stage 7: Target Codegen Plugin & Offline Verify\"]:::miss\n        S5 --> S7\n    end\n\n    S8[\"Stage 8: Standalone Hetero Runtime\"]:::cache\n\n    S3 --> S4\n    KEY -->|\"Cache Hit\"| S8\n    KEY -->|\"Cache Miss\"| S5\n    S7 -->|\"Write Back .pmc\"| S8\n```\n\n> **Figure C01-1 — Three-Band Compiler Pipeline:** Load-time stages run once per model, Stage 4 handles per-request dynamic shapes and cache lookup, and Stages 5–7 execute only on cache misses.\n\n| Band | Stages | Trigger Frequency | Primary Output |\n| --- | --- | --- | --- |\n| **Load-Time Frontend** | Stage 1–3 | Once per model load | Verified `PulseIR`, region graph, shared `.pwpk` weights |\n| **Dynamic Planner** | Stage 4 | Every inference request | Outer heterogeneous `ExecPlanIR` (DDR-only view) |\n| **NPU Optimizer & Codegen** | Stage 5–7 | Cache-miss NPU subgraphs only | Inner `EuTaskIR` and opaque target `.pmc` payload |"
+        },
+        "stages": {
+          "anchor": "C02",
+          "content": "### 2.1 Explicit Two-Layer Task IR Boundary\n\nTo keep heterogeneous host scheduling cleanly decoupled from chip-private hardware queues, the pipeline enforces two distinct task IRs:\n\n- **Outer `ExecPlanIR` (Stage 4 output):** Sees only DDR arena buffers, NPU/DSP/CPU dispatch nodes, parameterized cache coherency barriers, and lazy `If/Else` predicates; completely unaware of on-chip OCM or local SRAM.\n- **Inner `EuTaskIR` (Stage 5–6 output):** Scoped to a single NPU subgraph; expresses chip-agnostic `DmaTask`, `LocalPrefetchTask`, `ComputeTask`, and deadlock-checked `SyncTask` primitives over a three-tier memory view (`DDR` / `OCM` / `LOCAL_SRAM`).\n\n### 2.2 Stage Responsibilities\n\n1. **Stage 1–2 (Import & Verification):** Pluggable importers emit pure `PulseIR` and immediately pass through `IrVerifier` (`OpRegistry`-driven schema and symbolic shape checks) before region splitting.\n2. **Stage 3 (Dispatch & Weight Packing):** Verifies every NPU operator against the active plugin's `TargetOpRegistry` dtype/attribute matrix, forbids silent CPU fallback, and delegates static-channel weight packing to the plugin once.\n3. **Stage 4 (Dynamic Planning):** Evaluates `If/Else` conditions lazily (untaken branches perform zero compile, zero allocation, zero execution) and packs DDR activation lifetimes into a grow-only arena.\n4. **Stage 5–7 (Schedule DSL, Multi-EU & Codegen):** Consumes a validated `SchedulePlan` to fuse and tile operators within plugin-declared OCM limits, statically checks sync DAGs, and emits bit-identical `.pmc` artifacts via the target plugin."
+        },
+        "gates": {
+          "anchor": "C03",
+          "content": "### 3.1 Three-Tier Offline Verification Pyramid\n\n| Tier | Scope | Checked Invariants | Chip Coupling |\n| --- | --- | --- | --- |\n| **Layer 1: Generic IR Checks** | `PulseIR`, `ExecPlanIR`, `EuTaskIR` | Op schema & shape soundness, output-tile coverage, zero read/write races, deadlock-free sync DAG, OCM reserve protection. | 100% chip-agnostic |\n| **Layer 2: Target Hardware Checks** | Stage 7 plugin encoder | Legal target dtype/layout matrix, register constraint checks, hazard spacing, relocation bounds. | Encapsulated inside target plugin |\n| **Layer 3: Numerical & Regression** | Reference oracle & board runs | Numerical tolerance against chip-agnostic reference forward and multi-input race regression. | Parameterized tolerance |\n\n### 3.2 Red Lines and Error Policy\n\n- **Controlled degradation must stay numerically equivalent and observable:** OCM fallback ladders (fused -> double-buffered -> single-buffered -> weight streaming) and online cache-format upgrades are allowed only when they preserve numerical equivalence and emit structured trace events.\n- **Red-line violations fail fast:** Untrusted weight paths, schema mismatches, unsupported target dtypes, silent CPU fallbacks, OCM reserve violations, and sync cycles abort immediately with stage, operator, and remediation diagnostics."
+        }
+      },
+      "expected_document": "catalog/entries/subsystem-pipeline/en/example.md"
+    },
+    {
+      "document_class": "architecture",
+      "name": "pulsecore-pipeline-zh",
+      "template_id": "subsystem-pipeline",
+      "language": "zh-CN",
+      "metadata": {
+        "title": "PulseCore 编译流水线架构",
+        "status": "designed-only",
+        "revision": "1",
+        "model_sources": [
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "总体切分",
+            "target": "#C101"
+          },
+          {
+            "label": "分阶段与 IR",
+            "target": "#C102"
+          },
+          {
+            "label": "校验门禁",
+            "target": "#C103"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements-zh.md#R101"
+          ],
+          "design": [
+            "docs/design/pulseir-opset-zh.md#D101"
+          ]
+        },
+        "diagrams": [
+          {
+            "id": "C101-1",
+            "kind": "mermaid",
+            "concern": "pipeline-stages",
+            "model_view": "PulseCoreModel::CompilerPipeline",
+            "status": "designed-only",
+            "limits": "逻辑阶段拓扑，具体 Pass 实现与类边界归属模块详细设计。"
+          }
+        ]
+      },
+      "sections": {
+        "design": {
+          "anchor": "C101",
+          "content": "`PulseCore` 编译核心按执行频次切分为三段，避免动态图推理在每次请求时重复做加载期解析或重复编译：\n\n- **加载期前端（Stage 1–3，每模型 1 次）：** 导入模型、执行算子 Schema 与目标芯片支持性校验、切分 `If/Else` Region，并一次性打包共享权重 `.pwpk`。\n- **运行期动态规划（Stage 4，每次请求）：** 按实际输入形状与命中分支物化执行计划、规划零拷贝 `DeviceArena` 偏移并查 `.pmc` 缓存。\n- **NPU 优化与代码生成（Stage 5–7，仅缓存未命中）：** 仅对未命中子图运行 Schedule DSL 切分、片上 OCM 分配、多 EU 排程与插件编码。\n\n```mermaid\nflowchart TB\n    classDef load fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef dyn fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef miss fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065\n    classDef cache fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    subgraph P_LOAD[\"Load Time (Once per Model)\"]\n        S1[\"Stage 1-2: Import, IrVerifier & Region Split\"]:::load\n        S3[\"Stage 3: Target Support Check & Shared .pwpk Pack\"]:::load\n        S1 --> S3\n    end\n\n    subgraph P_REQ[\"Per-Request (Dynamic Graph)\"]\n        S4[\"Stage 4: Concrete Shape, Arena & ExecPlanIR\"]:::dyn\n        KEY{\"Lookup .pmc Cache\"}:::cache\n        S4 --> KEY\n    end\n\n    subgraph P_MISS[\"First Compile Only (Cache Miss)\"]\n        S5[\"Stage 5-6: Schedule DSL, OCM & Multi-EU -> EuTaskIR\"]:::miss\n        S7[\"Stage 7: Target Codegen Plugin & Offline Verify\"]:::miss\n        S5 --> S7\n    end\n\n    S8[\"Stage 8: Standalone Hetero Runtime\"]:::cache\n\n    S3 --> S4\n    KEY -->|\"Cache Hit\"| S8\n    KEY -->|\"Cache Miss\"| S5\n    S7 -->|\"Write Back .pmc\"| S8\n```\n\n> **图 C101-1 — 三段式编译流水线总览：** 加载期处理每模型仅跑一次，Stage 4 负责每次请求的动态规划与缓存查表，Stage 5–7 仅在缓存未命中时触发并回填 `.pmc`。\n\n| 分段 | 涵盖阶段 | 触发频次 | 核心输出 |\n| --- | --- | --- | --- |\n| **加载期前端** | Stage 1–3 | 每模型加载 **1 次** | 通过校验的 `PulseIR`、控制流 Region 图与共享 `.pwpk` |\n| **运行期动态规划** | Stage 4 | **每次请求**活跃分支 | 外层异构执行计划 `ExecPlanIR`（仅见 DDR） |\n| **NPU 优化与编码** | Stage 5–7 | 仅**缓存未命中**子图 | 内层微任务 `EuTaskIR` 与不透明目标 `.pmc` 载荷 |"
+        },
+        "stages": {
+          "anchor": "C102",
+          "content": "### 2.1 两层显式任务 IR 边界\n\n为防止跨设备调度与单芯片底层队列耦合，流水线强制区分两层任务 IR：\n\n- **外层 `ExecPlanIR`（Stage 4 产出）：** 仅感知 DDR Arena 缓冲、跨设备任务节点、参数化 Cache 屏障与惰性 `If/Else` 分支，对片上 OCM 与局部 SRAM 零感知。\n- **内层 `EuTaskIR`（Stage 5–6 产出）：** 仅针对单个 NPU 子图，以芯片无关的 `DmaTask`、`LocalPrefetchTask`、`ComputeTask` 与零死锁 `SyncTask` 描述三级存储（`DDR` / `OCM` / `LOCAL_SRAM`）上的并发执行。\n\n### 2.2 分阶段核心机制\n\n1. **Stage 1–2（导入与校验）：** 可插拔导入器生成纯净 `PulseIR` 后，立即过 `IrVerifier`（由 `OpRegistry` 驱动 Schema 与符号形状交叉校验），再执行控制流 Region 切分。\n2. **Stage 3（设备落位与权重打包）：** 按目标插件的 `TargetOpRegistry` 校验全部 NPU 算子的合法数制与属性约束，禁止静默 CPU 回退，并委托插件一次性打包静态通道权重。\n3. **Stage 4（动态规划）：** 惰性求值 `If/Else`（未命中分支零编译、零分配、零执行），通过高水位只增不减 Arena 规划跨张量复用偏移。\n4. **Stage 5–7（Schedule DSL 与编码）：** 消费 `SchedulePlan` 完成片上融合、多轴切分与多核同步排程，静态验证同步 DAG 无死锁后由目标插件输出跨架构一致的 `.pmc`。"
+        },
+        "gates": {
+          "anchor": "C103",
+          "content": "### 3.1 三层离线校验金字塔\n\n| 校验层级 | 作用对象 | 核心门禁 | 芯片相关性 |\n| --- | --- | --- | --- |\n| **Layer 1：通用 IR 静态校验** | `PulseIR`、`ExecPlanIR`、`EuTaskIR` | 算子 Schema 与形状自洽、输出切片完备性、零读写竞态与零死锁、OCM 预留区保护。 | 100% 芯片无关 |\n| **Layer 2：目标插件硬件校验** | Stage 7 插件编码器 | 目标芯片数制/布局合法矩阵、硬件寄存器约束检查、冒险等待窗口与重定位越界校验。 | 封装于芯片插件 |\n| **Layer 3：数值基准与回归** | 参考求值与真机回归 | 芯片无关参考前向数值容差对齐与多输入交替防竞态回归。 | 参数化容差 |\n\n### 3.2 核心红线与错误处理原则\n\n- **受控降级必须数值等价且可观测：** 片上切分降级阶梯（全融合 → 双缓冲 → 单缓冲 → 权重流式）及在线缓存版本升级重编均不得改变数值语义，且必须写入`性能 Trace` 记录原因。\n- **红线违规一律 Fail-Fast：** 非法权重路径、算子 Schema 违规、芯片不支持数制、静默 CPU 回退、触碰 OCM 预留区或同步环路均在对应阶段立即报错中止，并输出出错算子与修复指引。"
+        }
+      },
+      "expected_document": "catalog/entries/subsystem-pipeline/zh-CN/example.md"
+    },
+    {
+      "document_class": "design",
+      "name": "pulseir-opset",
+      "template_id": "module-design",
+      "language": "en",
+      "metadata": {
+        "title": "PulseIR Core, OpSpec and Orthogonal Registry Design",
+        "status": "designed-only",
+        "revision": "1",
+        "model_sources": [
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "Physical Boundaries",
+            "target": "#D01"
+          },
+          {
+            "label": "Registries",
+            "target": "#D02"
+          },
+          {
+            "label": "Validation Gates",
+            "target": "#D03"
+          },
+          {
+            "label": "Source Projection",
+            "target": "#D04"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements.md#R01"
+          ],
+          "architecture": [
+            "docs/architecture/pulsecore-pipeline.md#C02"
+          ],
+          "verification": [
+            "docs/verification/pulsecore-verification.md#V02"
+          ]
+        },
+        "diagrams": [
+          {
+            "id": "D01-1",
+            "kind": "svg",
+            "asset": "assets/module-layering.svg",
+            "concern": "physical-module-layering",
+            "model_view": "PulseCoreModel::PulseIRCore",
+            "status": "renderable-now; designed-only",
+            "limits": "Module dependency direction only; excludes CMake build flags."
+          },
+          {
+            "id": "D03-1",
+            "kind": "mermaid",
+            "concern": "validation-gates",
+            "model_view": "PulseCoreModel::OpRegistry",
+            "status": "designed-only",
+            "limits": "Shows mandatory three-gate sequence; excludes individual operator math rules."
+          }
+        ]
+      },
+      "sections": {
+        "boundaries": {
+          "anchor": "D01",
+          "content": "To prevent `ir/` headers from absorbing parser formats, chip-private alignment flags, and reference forward math, the IR and operator subsystem is physically partitioned into six single-responsibility modules:\n\n![PulseIR Physical Module Layering](assets/module-layering.svg)\n\n> **Figure D01-1 — PulseIR Physical Module Layering:** Dependency arrows point strictly inward toward `ir/` and `opset/`, isolating importers, optional reference evaluators, generic passes, and per-SoC target plugins.\n\n| Module Directory | Owns (Single Authority) | Strictly Forbidden (Anti-Pollution Wall) |\n| --- | --- | --- |\n| `ir/` | Pure graph data: `DType`, `SymDim`, `QuantParam`, `Tensor`, `OpNode`, `Region`, `Graph`. | ONNX/GGUF parser enums, chip-private fields, Pass logic, reference `forward()` math, file I/O. |\n| `opset/` | Declarative `OpSpec`, global `OpRegistry`, `IrVerifier`, and per-family `verify_schema` / `infer_shape_dtype`. | Target-chip dtype limits, vendor headers, hardware register constants. |\n| `importers/` | Format readers (`onnx/`, `safetensors/`, `gguf/`) mapping external models into `PulseIR`. | Bypassing `IrVerifier` or mutating global operator definitions. |\n| `passes/` | Chip-agnostic passes (region split, dispatch, arena, side tables). | Hardcoded node-name checks, ad-hoc string `if/else` op tables, chip constants. |\n| `reference/` | Optional chip-agnostic `FP64` forward evaluators and accuracy-bisect hooks. | Linking into production thin runtime binaries. |\n| `targets/<soc>/` | Per-chip `TargetOpRegistry` (legal dtype matrix, layout/attribute checker) and private `SideTable` hooks. | Mutating global `OpRegistry` singletons or importing sibling SoC headers. |"
+        },
+        "model": {
+          "anchor": "D02",
+          "content": "### 2.1 Two Orthogonal Registries\n\nChip-agnostic operator semantics and chip-specific hardware support evolve independently and therefore live in two orthogonal registries:\n\n1. **Global `OpRegistry` (`OpSpec`, chip-agnostic):** Unifies built-in and custom operators. Each `OpSpec` declares input/constant/optional/output slot schemas, attribute whitelist with types and defaults, quantization metadata rules, semantic tags, `verify_schema()`, `infer_shape_dtype()` (supporting `SymDim`), and an optional reference forward hook registered from `reference/`.\n2. **Per-Plugin `TargetOpRegistry` (isolated by `(target_id, op_type)`):** Unlike global-singleton overrides, every SoC plugin owns its own registry table declaring legal `(in_dtype, weight_dtype, bias_dtype, out_dtype)` combinations, supported tensor layouts, `check_target_support()` hardware bounds (e.g., max kernel/stride), and chip-specific normalization hooks whose outputs are stored in a pass-local `SideTable` rather than mutating `OpNode`."
+        },
+        "lifecycle": {
+          "anchor": "D03",
+          "content": "To eliminate the implicit assumption that upstream models are always well-formed, every model traverses three mandatory fail-fast verification gates:\n\n```mermaid\nflowchart LR\n    classDef imp fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef gate fill:#FFFBEB,stroke:#D97706,stroke-width:1.8px,color:#451A03\n    classDef ok fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    RAW[\"External Model<br/>ONNX / Safetensors / GGUF\"]:::imp\n    G1[\"Gate 1: Importer Sandbox<br/>Version, Path & Byte Bounds\"]:::gate\n    G2[\"Gate 2: IrVerifier (OpRegistry)<br/>DAG/SSA, OpSpec Schema & SymDim Shape\"]:::gate\n    G3[\"Gate 3: TargetSupportVerifier<br/>Per-SoC Dtype Matrix & HW Bounds\"]:::gate\n    READY[\"Verified PulseIR Ready for Stage 4\"]:::ok\n\n    RAW --> G1 --> G2 --> G3 --> READY\n```\n\n> **Figure D03-1 — Mandatory Three-Gate Input Verification Chain:** Malformed weight files, invalid operator schemas/shapes, and unsupported target chip dtypes are rejected deterministically before scheduling begins.\n\n- **Ownership & lifetime:** `Graph` owns `Tensor` and `OpNode` arenas by value; `OpRegistry` entries are immutable after process initialization; per-pass chip normalization outputs live in transient `SideTable` objects freed when the compilation request ends.\n- **Failure policy:** Any gate failure aborts compilation with structured diagnostics (`gate`, `op_name`, `op_type`, `reason`) and leaves active sessions untouched."
+        },
+        "projection": {
+          "anchor": "D04",
+          "content": "| Design Element | Planned Source Path | Planned Verification Hook |\n| --- | --- | --- |\n| `PulseIRCore` | `include/pulse/ir/graph.hpp`, `src/ir/graph.cpp` | `VER-IR-01` (header-isolation static check & DAG invariants) |\n| `OpRegistry` & `IrVerifier` | `include/pulse/opset/op_registry.hpp`, `src/opset/ir_verifier.cpp` | `VER-IR-02` (negative schema, missing slot, and shape-mismatch tests) |\n| `TargetOpRegistry` | `include/pulse/spi/target_op_registry.hpp`, `src/targets/<soc>/op_support.cpp` | `VER-IR-03` (multi-SoC concurrent dtype matrix & rejection tests) |"
+        }
+      },
+      "expected_document": "catalog/entries/module-design/en/example.md"
+    },
+    {
+      "document_class": "design",
+      "name": "pulseir-opset-zh",
+      "template_id": "module-design",
+      "language": "zh-CN",
+      "metadata": {
+        "title": "PulseIR 核心、OpSpec 与正交注册表详细设计",
+        "status": "designed-only",
+        "revision": "1",
+        "model_sources": [
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "物理边界",
+            "target": "#D101"
+          },
+          {
+            "label": "正交注册表",
+            "target": "#D102"
+          },
+          {
+            "label": "校验门禁",
+            "target": "#D103"
+          },
+          {
+            "label": "源码映射",
+            "target": "#D104"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements-zh.md#R101"
+          ],
+          "architecture": [
+            "docs/architecture/pulsecore-pipeline-zh.md#C102"
+          ],
+          "verification": [
+            "docs/verification/pulsecore-verification-zh.md#V102"
+          ]
+        },
+        "diagrams": [
+          {
+            "id": "D101-1",
+            "kind": "svg",
+            "asset": "assets/module-layering.svg",
+            "concern": "physical-module-layering",
+            "model_view": "PulseCoreModel::PulseIRCore",
+            "status": "renderable-now; designed-only",
+            "limits": "展示六个物理模块单向依赖与反污染墙，不含具体 CMake 选项。"
+          },
+          {
+            "id": "D103-1",
+            "kind": "mermaid",
+            "concern": "validation-gates",
+            "model_view": "PulseCoreModel::OpRegistry",
+            "status": "designed-only",
+            "limits": "描述三道输入校验门禁串联顺序，不含单算子数学推导公式。"
+          }
+        ]
+      },
+      "sections": {
+        "boundaries": {
+          "anchor": "D101",
+          "content": "为彻底杜绝 `ir/` 头文件混写模型解析码表、单芯片对齐字段与算子参考前向实现，将 IR 与算子体系物理拆分为六个单一职责模块：\n\n![PulseIR 物理模块分层与反污染边界](assets/module-layering.svg)\n\n> **图 D101-1 — PulseIR 物理模块分层与反污染边界：** 依赖严格单向指向 `ir/` 与 `opset/`，将导入器、可选参考求值、通用 Pass 与芯片插件彻底隔离。\n\n| 物理目录 | 唯一职责归属 | 严格禁令（反污染红线） |\n| --- | --- | --- |\n| `ir/` | 纯图数据结构：`DType`、`SymDim`、`QuantParam`、`Tensor`、`OpNode`、`Region`、`Graph`。 | 严禁塞入 ONNX/GGUF 枚举、单芯片私有字段、Pass 逻辑、参考 `forward()` 或文件 I/O。 |\n| `opset/` | 声明式 `OpSpec`、全局 `OpRegistry`、`IrVerifier` 及按算子族拆分的 Schema / `shape_infer`。 | 严禁包含单芯片数制限值、厂商头文件或寄存器常量。 |\n| `importers/` | 格式导入器（`onnx/`、`safetensors/`、`gguf/`），将外部模型转为 `PulseIR`。 | 严禁绕过 `IrVerifier` 或覆写全局算子定义。 |\n| `passes/` | 芯片无关图变换（控制流切分、异构落位、Arena、SideTable）。 | 严禁硬编码节点名、堆砌字符串 `if/else` 算子分支或写死芯片参数。 |\n| `reference/` | 可选芯片无关 `FP64` 参考前向与`精度对分`钩子。 | 严禁链接进入板端生产极瘦运行时二进制。 |\n| `targets/<soc>/` | 每芯片独立 `TargetOpRegistry`（数制矩阵、布局/属性校验）与阶段私有 `SideTable` 钩子。 | 严禁修改全局 `OpRegistry` 单例或跨芯片互引头文件。 |"
+        },
+        "model": {
+          "anchor": "D102",
+          "content": "### 2.1 两个正交注册表（语义与硬件彻底解耦）\n\n算子通用语义与目标芯片硬件支持正交演进，由两张独立注册表分别承载：\n\n1. **全局 `OpRegistry`（`OpSpec`，芯片无关）：** 统一管理内置与自定义算子。每个 `OpSpec` 声明输入/常量/可选/输出槽位、属性白名单及类型范围、量化元数据规则、语义标签、`verify_schema()`、`infer_shape_dtype()`（原生支持 `SymDim`）以及由 `reference/` 独立挂接的参考前向钩子。\n2. **插件内 `TargetOpRegistry`（按 `(target_id, op_type)` 隔离）：** 各芯片插件独立维护合法 `(in_dtype, weight_dtype, bias_dtype, out_dtype)` 组合矩阵、布局与硬件属性校验回调 `check_target_support()`（如拦截非法 NCHW、超限卷积核或不支持浮点权重），芯片专属规整结果写入阶段私有 `SideTable`，彻底清除 `OpNode` 上的单芯片污染字段。"
+        },
+        "lifecycle": {
+          "anchor": "D103",
+          "content": "为彻底打破「假设上游模型一定合法」的隐含前提，所有输入模型必须依次通过三道强制 Fail-Fast 校验门禁：\n\n```mermaid\nflowchart LR\n    classDef imp fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.8px,color:#1E1B4B\n    classDef gate fill:#FFFBEB,stroke:#D97706,stroke-width:1.8px,color:#451A03\n    classDef ok fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    RAW[\"External Model<br/>ONNX / Safetensors / GGUF\"]:::imp\n    G1[\"Gate 1: Importer Sandbox<br/>Version, Path & Byte Bounds\"]:::gate\n    G2[\"Gate 2: IrVerifier (OpRegistry)<br/>DAG/SSA, OpSpec Schema & SymDim Shape\"]:::gate\n    G3[\"Gate 3: TargetSupportVerifier<br/>Per-SoC Dtype Matrix & HW Bounds\"]:::gate\n    READY[\"Verified PulseIR Ready for Stage 4\"]:::ok\n\n    RAW --> G1 --> G2 --> G3 --> READY\n```\n\n> **图 D103-1 — 三道强制输入校验门禁链路：** 外置权重越界、算子 Schema/形状不一致以及目标芯片不支持数制在排程前即被逐级拦截。\n\n- **所有权与生命周期：** `Graph` 按值持有 `Tensor` 与 `OpNode` 内存池；`OpRegistry` 进程初始化后只读无锁；芯片规整生成的 `SideTable` 随单次编译请求结束自动释放。\n- **异常处置：** 任一门禁失败立即中止编译并返回结构化诊断（门禁名、出错算子、缺失约束与修复建议），不污染既有会话状态。"
+        },
+        "projection": {
+          "anchor": "D104",
+          "content": "| 设计要素 | 计划源码路径 | 计划验证钩子 |\n| --- | --- | --- |\n| `PulseIRCore` | `include/pulse/ir/graph.hpp`、`src/ir/graph.cpp` | `VER-IR-01`（头文件反污染静态审计与 DAG 不变量单测） |\n| `OpRegistry` 与 `IrVerifier` | `include/pulse/opset/op_registry.hpp`、`src/opset/ir_verifier.cpp` | `VER-IR-02`（非法属性、缺失槽位与形状冲突负向单测） |\n| `TargetOpRegistry` | `include/pulse/spi/target_op_registry.hpp`、`src/targets/<soc>/op_support.cpp` | `VER-IR-03`（服务端多芯片共存数制矩阵与拦截测试） |"
+        }
+      },
+      "expected_document": "catalog/entries/module-design/zh-CN/example.md"
+    },
+    {
+      "document_class": "interface",
+      "name": "artifact-protocol",
+      "template_id": "boundary-protocol",
+      "language": "en",
+      "metadata": {
+        "title": "PulseCore Artifact Container and Plugin SPI Protocol",
+        "status": "designed-only",
+        "revision": "1",
+        "model_sources": [
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "Ownership",
+            "target": "#I01"
+          },
+          {
+            "label": "Envelope & Layout",
+            "target": "#I02"
+          },
+          {
+            "label": "Compatibility Matrix",
+            "target": "#I03"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements.md#R01"
+          ],
+          "verification": [
+            "docs/verification/pulsecore-verification.md#V02"
+          ]
+        },
+        "diagrams": [
+          {
+            "id": "I02-1",
+            "kind": "mermaid",
+            "concern": "container-envelope",
+            "model_view": "PulseCoreModel::ArtifactContainer",
+            "status": "designed-only",
+            "limits": "Logical section layout; byte-level C structs are pinned in target_artifact.h."
+          }
+        ]
+      },
+      "sections": {
+        "ownership": {
+          "anchor": "I01",
+          "content": "This protocol governs the boundary between the chip-agnostic `PulseCore` cache/runtime and isolated target SoC plugins:\n\n| Artifact / Handle | Producer | Consumer | Lifetime & Freeing Rule |\n| --- | --- | --- | --- |\n| `.pmc` Generic Envelope | `MCodeCacheManager` | `MCodeCacheManager` & Runtime | Read-only `mmap` view; unmapped only after all referencing tasks drain. |\n| `TargetPayloadSection` (opaque) | `TargetCodegenPlugin` | `DeviceExecutionHal` | Passed as immutable `(ptr, len)` slice; generic layers never parse its bytes. |\n| `.pwpk` Shared Weights | `TargetWeightCodec` (load time) | Session `PersistentWeightPool` | Allocated once per session via HAL; freed only after all arenas and plugin handles destroy. |"
+        },
+        "protocol": {
+          "anchor": "I02",
+          "content": "Every cached execution unit separates a **chip-agnostic fixed-endian envelope** from an **opaque target payload** so adding new SoCs requires zero container changes:\n\n```mermaid\nflowchart LR\n    classDef env fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef opq fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065\n    classDef wgt fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    HDR[\"GenericHmcHeader (Little-Endian)<br/>Magic, Container Ver, 7D Cache Key, target_id, Payload Ver\"]:::env\n    META[\"Region MetaTable (64B Aligned)<br/>Logical I/O, Arena Offsets, Barriers, Weight Refs\"]:::env\n    PAY[\"Opaque TargetPayloadSection<br/>Plugin-Owned Microcode & Relocations\"]:::opq\n    WP[\"Shared .pwpk Weight File (128B Aligned)<br/>Independent weight_codec_ver + Packed Slices\"]:::wgt\n\n    HDR --> META --> PAY\n    META -.->|\"Slice Offset Ref\"| WP\n```\n\n> **Figure I02-1 — Generic Envelope vs Opaque Target Payload:** The cache manager validates only the generic header and region table, forwarding the opaque payload verbatim to the registered target plugin while referencing shared `.pwpk` weight slices.\n\n- **Plugin ABI handshake:** Dynamic plugins expose one pure-C descriptor function returning `struct_size`, `plugin_abi_major.minor`, `target_id`, and a pure-C vtable—zero C++ STL types cross `dlopen`.\n- **Cross-architecture determinism:** All envelope headers use explicit fixed-width little-endian fields and deterministic ordering so x86_64 AOT and ARM64 JIT produce byte-identical SHA-256 digests."
+        },
+        "compatibility": {
+          "anchor": "I03",
+          "content": "Every opened `.pmc` / `.pwpk` file runs a mandatory **probe-before-load** handshake:\n\n| Probe Outcome | Online JIT / Hybrid Mode | Read-Only AOT-Only Mode | `.pwpk` Weight Reuse |\n| --- | --- | --- | --- |\n| **Same major, compatible minor, valid SHA-256** | Load directly (missing optional minor fields take defaults). | Load directly. | 100% reused. |\n| **Major container/payload mismatch** | Emit `CACHE_MISS_FORMAT_UPGRADE` trace event, recompile via Stages 5–7, and atomically replace writable cache entry. | Fail fast with `ERR_ARTIFACT_INCOMPATIBLE` carrying actual vs required versions. | Reused whenever `weight_codec_major` and weight digest match. |\n| **Bad magic, wrong `target_id`, or checksum corruption** | Emit `CACHE_MISS_CORRUPTED`, quarantine entry, and recompile cleanly. | Fail fast with `ERR_ARTIFACT_CORRUPTED`. | Rebuilt only if `.pwpk` itself fails verification. |"
+        }
+      },
+      "expected_document": "catalog/entries/boundary-protocol/en/example.md"
+    },
+    {
+      "document_class": "interface",
+      "name": "artifact-protocol-zh",
+      "template_id": "boundary-protocol",
+      "language": "zh-CN",
+      "metadata": {
+        "title": "PulseCore 产物容器与插件 SPI 协议",
+        "status": "designed-only",
+        "revision": "1",
+        "model_sources": [
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "所有权",
+            "target": "#I101"
+          },
+          {
+            "label": "容器布局",
+            "target": "#I102"
+          },
+          {
+            "label": "版本兼容矩阵",
+            "target": "#I103"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements-zh.md#R101"
+          ],
+          "verification": [
+            "docs/verification/pulsecore-verification-zh.md#V102"
+          ]
+        },
+        "diagrams": [
+          {
+            "id": "I102-1",
+            "kind": "mermaid",
+            "concern": "container-envelope",
+            "model_view": "PulseCoreModel::ArtifactContainer",
+            "status": "designed-only",
+            "limits": "展示通用外框与不透明载荷逻辑分段，C 结构体位宽见 target_artifact.h。"
+          }
+        ]
+      },
+      "sections": {
+        "ownership": {
+          "anchor": "I101",
+          "content": "本协议约束芯片无关 `PulseCore` 缓存/运行时与隔离目标芯片插件之间的交接边界：\n\n| 产物 / 句柄 | 生产者 | 消费者 | 生命周期与释放约束 |\n| --- | --- | --- | --- |\n| `.pmc` 通用外框 | `MCodeCacheManager` | 缓存管理器与运行时 | 只读 `mmap` 视图；须待所有引用中的异步任务排空后方可解除映射。 |\n| `TargetPayloadSection`（不透明） | 目标代码生成插件 | `DeviceExecutionHal` | 以只读 `(ptr, len)` 切片透传；通用层严禁解析其内部指令与重定位表。 |\n| `.pwpk` 共享权重包 | 目标权重编解码器（加载期） | Session 持久化权重池 | 每会话经 HAL 分配一次；必须在全部 Arena 与插件句柄销毁后再释放。 |"
+        },
+        "protocol": {
+          "anchor": "I102",
+          "content": "所有缓存执行单元均拆分为**芯片无关固定端序外框**与**不透明目标载荷**，扩展新芯片时容器格式零修改：\n\n```mermaid\nflowchart LR\n    classDef env fill:#ECFEFF,stroke:#0891B2,stroke-width:1.8px,color:#083344\n    classDef opq fill:#F5F3FF,stroke:#7C3AED,stroke-width:1.8px,color:#2E1065\n    classDef wgt fill:#ECFDF5,stroke:#059669,stroke-width:1.8px,color:#064E3B\n\n    HDR[\"GenericHmcHeader (Little-Endian)<br/>Magic, Container Ver, 7D Cache Key, target_id, Payload Ver\"]:::env\n    META[\"Region MetaTable (64B Aligned)<br/>Logical I/O, Arena Offsets, Barriers, Weight Refs\"]:::env\n    PAY[\"Opaque TargetPayloadSection<br/>Plugin-Owned Microcode & Relocations\"]:::opq\n    WP[\"Shared .pwpk Weight File (128B Aligned)<br/>Independent weight_codec_ver + Packed Slices\"]:::wgt\n\n    HDR --> META --> PAY\n    META -.->|\"Slice Offset Ref\"| WP\n```\n\n> **图 I102-1 — 通用容器外框与不透明目标载荷解耦：** 缓存管理器仅校验通用头部与元数据表，将不透明载荷原样透传给已注册目标插件，并按偏移复用共享 `.pwpk` 权重。\n\n- **插件 ABI 握手：** 动态插件仅导出一个纯 C 描述入口，返回 `struct_size`、`plugin_abi_major.minor`、`target_id` 与纯 C 函数表，严禁任何 C++ STL 类型跨 `dlopen` 边界。\n- **跨架构逐字节确定性：** 全部头部字段采用显式小端固定宽整数与确定性排序，确保 x86_64 离线 AOT 与 ARM64 板端 JIT 产出 SHA-256 完全一致。"
+        },
+        "compatibility": {
+          "anchor": "I103",
+          "content": "打开任意 `.pmc` / `.pwpk` 文件时强制执行**先探测、后加载、安全降级**规则：\n\n| 探测结果 | 在线 JIT / 混合部署模式 | 只读离线 AOT 模式 | `.pwpk` 权重复用行为 |\n| --- | --- | --- | --- |\n| **同主版本、兼容次版本且校验和通过** | 直接`缓存命中`加载（旧次版本缺失可选字段填默认值）。 | 直接加载。 | 100% 复用。 |\n| **容器或载荷主版本不匹配** | 记录 `CACHE_MISS_FORMAT_UPGRADE` Trace 事件，自动降级走`首次编译`重编并原子替换可写缓存条目。 | 立即 Fail-Fast 返回 `ERR_ARTIFACT_INCOMPATIBLE`（附带实测与所需版本）。 | 若 `weight_codec_major` 与权重摘要兼容，仍复用既有 `.pwpk`。 |\n| **魔数非法、`target_id` 冲突或校验和损坏** | 记录 `CACHE_MISS_CORRUPTED`，隔离损坏条目并干净重编。 | 立即 Fail-Fast 返回 `ERR_ARTIFACT_CORRUPTED`。 | 仅当 `.pwpk` 自身损坏时重建。 |"
+        }
+      },
+      "expected_document": "catalog/entries/boundary-protocol/zh-CN/example.md"
     },
     {
       "document_class": "requirements",
-      "name": "sensor-system-requirements-zh",
-      "layer": null,
+      "name": "pulsecore-requirements",
+      "template_id": "system-requirements",
+      "language": "en",
+      "metadata": {
+        "title": "PulseCore Backend System Requirements",
+        "status": "proposed",
+        "revision": "1",
+        "model_sources": [
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "Goals & Non-Goals",
+            "target": "#R01"
+          },
+          {
+            "label": "Requirements",
+            "target": "#R02"
+          },
+          {
+            "label": "Acceptance Conditions",
+            "target": "#R03"
+          }
+        ],
+        "trace": {
+          "architecture": [
+            "docs/architecture/pulsecore-overview.md#B01"
+          ],
+          "verification": [
+            "docs/verification/pulsecore-verification.md#V01"
+          ]
+        }
+      },
+      "sections": {
+        "scope": {
+          "anchor": "R01",
+          "content": "`PulseCore` delivers a standalone C++17 neural-network compiler and heterogeneous runtime supporting both on-board ARM64 JIT and server-side x86_64 offline AOT compilation.\n\n**Explicit Non-Goals**\n\n- **No quantization or PTQ calibration:** Upstream tooling owns quantization; `PulseCore` compiles and runs pre-quantized and floating-point models as supplied.\n- **No silent CPU fallback:** Operators unsupported on the target NPU must fail fast unless explicitly assigned by the caller."
+        },
+        "requirements": {
+          "anchor": "R02",
+          "content": "| ID | Requirement | Rationale |\n| --- | --- | --- |\n| `REQ-01` | Support `ONNX`, `Safetensors`, and `GGUF` inputs with declarative schema, symbolic shape, and target dtype verification prior to scheduling. | Eliminates implicit trust in malformed upstream models and catches unsupported dtypes with actionable diagnostics. |\n| `REQ-02` | Execute dynamic shapes (`SymDim`) and `If/Else` branches lazily, reusing shared `.pwpk` weights and cached `.pmc` microcode across matching shapes. | Prevents redundant compilation latency and storage bloat from static multi-batch copies. |\n| `REQ-03` | Produce byte-identical `.pmc`/`.pwpk` artifacts between x86_64 AOT and ARM64 JIT builds, with safe version negotiation on upgrade. | Enables seamless server pre-compilation and crash-safe on-board cache hits. |\n| `REQ-04` | Isolate all chip-private capabilities, dtype matrices, encoding, and driver calls behind versioned SoC plugins. | Keeps common compiler and runtime layers unchanged when onboarding new SoC generations. |"
+        },
+        "acceptance": {
+          "anchor": "R03",
+          "content": "| Requirement | Measurable Acceptance Condition | Planned Verification |\n| --- | --- | --- |\n| `REQ-01` | 100% of malformed schema, shape-mismatch, and illegal-dtype negative fixtures reject at Gates 1–3 with structured op diagnostics. | `VER-IR-02`, `VER-IR-03` (`docs/verification/pulsecore-verification.md#V03`) |\n| `REQ-02` | Untaken `If/Else` branches incur 0 compile calls and 0 device bytes; repeated concrete shapes achieve cache hit without entering Stages 5–7. | `VER-DYN-01` (`docs/verification/pulsecore-verification.md#V03`) |\n| `REQ-03` | SHA-256 digests of x86_64 AOT and ARM64 JIT artifacts match 100% bit-for-bit; incompatible major cache files recompile online and fail fast in AOT-only mode. | `VER-CACHE-01` (`docs/verification/pulsecore-verification.md#V03`) |\n| `REQ-04` | Static include/symbol audit confirms zero vendor SDK headers or SoC constants inside `include/pulse/` and `src/internal/`. | `VER-IR-01` (`docs/verification/pulsecore-verification.md#V03`) |"
+        }
+      },
+      "expected_document": "catalog/entries/system-requirements/en/example.md"
+    },
+    {
+      "document_class": "requirements",
+      "name": "pulsecore-requirements-zh",
       "template_id": "system-requirements",
       "language": "zh-CN",
       "metadata": {
-        "title": "虚构 Aster 远程监测能力需求",
-        "status": "虚构示例",
+        "title": "PulseCore 后端系统需求规范",
+        "status": "proposed",
         "revision": "1",
         "model_sources": [
-          "mbse/model/example.sysml"
-        ]
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "目标与非目标",
+            "target": "#R101"
+          },
+          {
+            "label": "系统需求",
+            "target": "#R102"
+          },
+          {
+            "label": "验收条件",
+            "target": "#R103"
+          }
+        ],
+        "trace": {
+          "architecture": [
+            "docs/architecture/pulsecore-overview-zh.md#B101"
+          ],
+          "verification": [
+            "docs/verification/pulsecore-verification-zh.md#V101"
+          ]
+        }
       },
       "sections": {
-        "purpose": {
-          "anchor": "R10600",
-          "content": "Aster 为过去依赖人工读数的温室引入新的远程监测能力，目标是持续掌握环境状态，而非对既有接口做局部修改。能力范围包括本地感知、缓冲和远程读取，不包括自动灌溉或长期分析。",
-          "fields": {
-            "system_boundary": "能力包含本地传感、短期缓冲和远程读取；灌溉控制与长期分析由独立系统承担。"
-          }
+        "scope": {
+          "anchor": "R101",
+          "content": "`PulseCore` 交付一套基于便携 C++17 的纯后端 NPU 编译器与独立异构运行时，统一支持板端 ARM64 实时编译（JIT）与服务端 x86_64 离线编译（AOT）。\n\n**明确非目标（Non-Goals）**\n\n- **不做量化与 PTQ 校准：** 量化由上游工具链完成，`PulseCore` 严格按输入模型声明的量化或浮点精度直接编译运行。\n- **不做静默 CPU 回退：** 未经调用方显式指定时，目标 NPU 不支持的算子一律 Fail-Fast 报错，杜绝静默回退掩盖性能劣化。"
         },
         "requirements": {
-          "anchor": "R10601",
-          "content": "系统应每分钟采样一次，在连接中断时保留最近十个有效读数，并向已授权控制器提供当前值和近期值。该能力以连续可见性为目标，同时避免把集线器扩展为控制或分析平台。",
-          "fields": {
-            "normative_statements": "系统应提供 60 秒采样、UTC 时间戳、中断期间十项有效历史、最新值查询以及明确的无效数据拒绝行为。",
-            "rationale": "操作人员需要可信的当前状态和有限的故障追溯信息，授权边界与有限历史则控制实现复杂度和误用风险。"
-          }
+          "anchor": "R102",
+          "content": "| 编号 | 需求陈述 | 工程依据 |\n| --- | --- | --- |\n| `REQ-01` | 支持 `ONNX`、`Safetensors`、`GGUF` 导入，并在排程前执行声明式算子 Schema、符号形状与目标芯片数制校验。 | 消除「假设输入合法」隐患，在前端即给出定位到具体算子的报错信息。 |\n| `REQ-02` | 原生支持动态形状（`SymDim`）与 `If/Else` 惰性求值，跨形状复用共享 `.pwpk` 权重与 `.pmc` 缓存。 | 避免静态多 Batch 副本导致的编译耗时膨胀与存储浪费。 |\n| `REQ-03` | x86_64 离线 AOT 与 ARM64 板端 JIT 产出 `.pmc`/`.pwpk` 逐字节一致，且格式升级具备安全探测与降级重编能力。 | 支撑服务端预编分发与板端断电安全`缓存命中`运行。 |\n| `REQ-04` | 全部芯片能力表、数制矩阵、微码编码与驱动调用收口在版本化目标插件内。 | 确保扩展新芯片时通用编译核心与运行时零改动。 |"
         },
         "acceptance": {
-          "anchor": "R10602",
-          "content": "能力验收由周期采样演示、连接中断演示和授权查询演示共同构成。每项演示都必须产生可测量的输出，以下数值是计划准则而非已经观察到的能力结果。",
-          "fields": {
-            "measurable_conditions": "从空历史和虚拟 UTC 时刻 T0 = 2026-01-01T00:00:00Z 开始，在 T0+60n 秒注入 20.0+(n-1)/10，n=1..60。全部 59 个相邻间隔应为 60±0.1 秒，所有时间戳应等于对应的 UTC 时刻 T0+60n，一小时内应接受 60 个样本。第 58 次 tick 后断开连接，第 60 次 tick 后立即重连，期间继续采集；重连后的授权最新值及历史查询应返回最新值 25.9 和 2026-01-01T01:00:00Z，并按顺序返回 n=51..60 的 25.0..25.9 及原始时间戳。在独立重置用例中于 T0+60 秒注入 NaN，应拒绝该值且历史为空，查询返回 NOT_READY。",
-            "verification_method": "使用虚拟 UTC 时钟和脚本探头执行规定计划，记录每次接受的 tick，比较精确时间戳、相邻周期及总数。重连后检查保留历史和授权最新值、历史查询响应，再从重置状态独立检查无效输入拒绝。全部条件均尚未执行。"
-          }
-        },
-        "trace": {
-          "anchor": "R10603",
-          "content": "新能力将分别由背景、组成、交互、数据、操作和验证制品细化，需求文档不复制这些制品的内部细节。模型参与者用于建立能力上下文，设计链接用于分配后续实现责任。",
-          "fields": {
-            "model_elements": "Example::Sensor、Example::Controller 和 Example::WeatherService 标识新能力的模型参与者。",
-            "design_links": "Aster system-context 与读取管线设计拥有实现分配，需求仅保留外部可观察目标和约束。"
-          }
-        },
-        "limits": {
-          "anchor": "R10604",
-          "content": "控制器注册、授权机制、多年数据保留和执行器安全需求仍需独立分析。在这些事项解决前，本示例不能作为真实能力批准或生产部署的依据。",
-          "fields": {
-            "unresolved_items": "控制器注册、凭据管理、长期存储和执行器安全性超出本虚构能力示例的范围。"
-          }
+          "anchor": "R103",
+          "content": "| 需求编号 | 可测验收条件 | 计划验证用例 |\n| --- | --- | --- |\n| `REQ-01` | 非法 Schema、形状冲突与芯片不支持数制负向用例 100% 在 Gate 1–3 被拦截并输出结构化诊断。 | `VER-IR-02`、`VER-IR-03`（`docs/verification/pulsecore-verification-zh.md#V103`） |\n| `REQ-02` | 未命中 `If/Else` 分支编译次数与分配字节均为 0；重复形状请求直接`缓存命中`跳过 Stage 5–7。 | `VER-DYN-01`（`docs/verification/pulsecore-verification-zh.md#V103`） |\n| `REQ-03` | x86_64 AOT 与 ARM64 JIT 产物 SHA-256 100% 逐字节一致；主版本不兼容缓存文件在线安全重编、只读 AOT 模式明确报错。 | `VER-CACHE-01`（`docs/verification/pulsecore-verification-zh.md#V103`） |\n| `REQ-04` | 静态头文件与符号审计确认 `include/pulse/` 与 `src/internal/` 零厂商 SDK 头文件与零单芯片常量。 | `VER-IR-01`（`docs/verification/pulsecore-verification-zh.md#V103`） |"
         }
       },
       "expected_document": "catalog/entries/system-requirements/zh-CN/example.md"
     },
     {
-      "document_class": "architecture",
-      "name": "sensor-system-context",
-      "layer": null,
-      "template_id": "system-context",
-      "language": "en",
-      "metadata": {
-        "title": "Aster system context and boundary",
-        "status": "fictional-example",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "boundary": {
-          "anchor": "B100",
-          "content": "AsterHub is the only element inside the product boundary. Operator and WeatherService are external actors; the figure shows exchange direction without implying internal decomposition.\n\n![Aster boundary and exchanges](assets/system-context.svg)\n\n> **Figure B100-1 — Aster boundary and exchanges.**  \n> **Question:** Which parts are inside Aster and what crosses its boundary?  \n> **Model view:** Example::SystemContext  \n> **Companions:** The external interface table and component-composition example.  \n> **Status:** renderable-now; designed-only  \n> **Reading:** AsterHub is inside the dashed boundary; Operator and WeatherService are outside, with readings leaving and calibration commands entering.  \n> **Limits:** The view shows context and exchange direction, not internal components, protocols, or deployment nodes.\n",
-          "fields": {
-            "system_boundary": "AsterHub owns sampling and buffering; Operator and WeatherService, probe power supply, and irrigation decisions are outside.",
-            "external_actors": "Operator requests current readings and sends calibration commands; WeatherService supplies forecast data used only for display context.",
-            "diagram_decisions": "[{\"concern\":\"system-boundary\",\"applies\":true,\"choice\":\"figure\",\"rationale\":\"A boundary view makes inside/outside ownership and exchange direction unambiguous.\",\"asset\":\"assets/system-context.svg\",\"model_view\":\"Example::SystemContext\"}]"
-          }
-        },
-        "interfaces": {
-          "anchor": "B101",
-          "content": "Validated readings leave AsterHub for Operator, calibration commands enter from Operator, and forecast records arrive from WeatherService without being stored as sensor measurements.",
-          "fields": {
-            "information_flows": "Outgoing Reading and HistoryResponse, incoming CalibrationCommand, and incoming ForecastRecord have distinct meanings and owners.",
-            "interface_participants": "AsterHub is provider for readings and receiver for calibration; Operator consumes readings; WeatherService is a read-only forecast source."
-          }
-        },
-        "behavior": {
-          "anchor": "B102",
-          "content": "AsterHub continues sampling when Operator disconnects and labels forecast data as external context rather than using it to alter readings.",
-          "fields": {
-            "interactions": "Operator queries and calibrates, WeatherService publishes forecasts, and AsterHub samples and responds independently of forecast availability.",
-            "states": "Online, operator-disconnected, and forecast-unavailable states clarify which external losses do and do not affect collection."
-          }
-        },
-        "constraints": {
-          "anchor": "B103",
-          "content": "No external actor may rewrite buffered history, and calibration commands never change the meaning of the Reading timestamp or measured value.",
-          "fields": {
-            "constraints": "History is read-only externally, forecast data is informational, and calibration applies only to subsequent samples.",
-            "design_rationale": "These boundaries prevent external systems from silently corrupting measurement provenance or becoming hidden sampling dependencies."
-          }
-        },
-        "trace": {
-          "anchor": "B104",
-          "content": "Example::SystemContext names the fictional view behind the figure; the component-composition and operation-contract examples own internal and protocol details.",
-          "fields": {
-            "model_elements": "Example::SystemContext, Example::Sensor, Example::Controller, and Example::WeatherService define the context participants and view.",
-            "verification_links": "A planned context review checks boundary placement, actor coverage, exchange direction, and the absence of internal-only details."
-          }
-        }
-      },
-      "expected_document": "catalog/entries/system-context/en/example.md"
-    },
-    {
-      "document_class": "architecture",
-      "name": "sensor-system-context-zh",
-      "layer": null,
-      "template_id": "system-context",
-      "language": "zh-CN",
-      "metadata": {
-        "title": "虚构 Aster 系统背景与边界",
-        "status": "虚构示例",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "boundary": {
-          "anchor": "B10800",
-          "content": "AsterHub 是产品边界内唯一的系统主体，Operator 和 WeatherService 均为外部参与者。本例仅有三个参与者和两类主要交换方向，表格足以准确呈现归属与方向，因此不再增加背景图。\n\n| 边界要素 | 归属与交换关系 |\n| --- | --- |\n| AsterHub | 边界内负责采样、缓冲和响应 |\n| Operator | 边界外读取 Reading 并发送 CalibrationCommand |\n| WeatherService | 边界外提供 ForecastRecord，不参与测量写入 |",
-          "fields": {
-            "system_boundary": "AsterHub 负责采样和缓冲；Operator、WeatherService、探头供电及灌溉决策均位于边界之外。",
-            "external_actors": "Operator 查询当前读数并发送校准命令，WeatherService 仅提供用于显示背景的天气预报。",
-            "diagram_decisions": "[{\"concern\":\"system-boundary\",\"applies\":true,\"choice\":\"table\",\"rationale\":\"三个参与者和两类交换方向用表格即可无歧义地表达，图形不会增加新的边界信息。\",\"asset\":null,\"model_view\":null}]"
-          }
-        },
-        "interfaces": {
-          "anchor": "B10801",
-          "content": "经过验证的读数由 AsterHub 流向 Operator，校准命令由 Operator 流入，天气预报则由 WeatherService 独立到达。ForecastRecord 不会被保存为传感器测量，因而三类信息的所有权和语义不会混淆。",
-          "fields": {
-            "information_flows": "出向 Reading 与 HistoryResponse、入向 CalibrationCommand 和入向 ForecastRecord 分别具有独立的生产者、消费者和语义。",
-            "interface_participants": "AsterHub 是读数提供者和校准接收者，Operator 消费读数，WeatherService 是只读预报来源。"
-          }
-        },
-        "behavior": {
-          "anchor": "B10802",
-          "content": "Operator 断开时 AsterHub 继续采样，天气预报不可用时仅标记外部背景缺失，不改变任何测量值。该行为说明两类外部依赖的消失具有不同影响，不能统一解释为采集中断。",
-          "fields": {
-            "interactions": "Operator 执行查询和校准，WeatherService 发布预报，AsterHub 独立采样并响应，预报可用性不参与测量控制。",
-            "states": "在线、操作者断连和预报不可用三个状态用于区分外部缺失是否影响采集行为。"
-          }
-        },
-        "constraints": {
-          "anchor": "B10803",
-          "content": "任何外部参与者都不得改写已缓冲历史，校准命令不得改变 Reading 时间戳和测量值的含义。通过这些约束，外部输入不能悄悄破坏测量来源或成为隐藏的采样依赖。",
-          "fields": {
-            "constraints": "历史对外只读，预报仅作背景信息，校准只影响命令接受后的样本。",
-            "design_rationale": "明确限制外部写入和校准作用时点，可以保护测量溯源并避免天气预报成为采样正确性的隐式前提。"
-          }
-        },
-        "trace": {
-          "anchor": "B10804",
-          "content": "Example::SystemContext 标识本虚构背景的模型视图，component-composition 和 operation-contract 示例分别拥有内部组成与协议细节。计划评审只检查边界和交换，不据此声称内部实现已经验证。",
-          "fields": {
-            "model_elements": "Example::SystemContext、Example::Sensor、Example::Controller 和 Example::WeatherService 定义背景参与者及视图。",
-            "verification_links": "计划背景评审检查边界位置、参与者覆盖、交换方向以及内部细节是否被误写入本文。"
-          }
-        }
-      },
-      "expected_document": "catalog/entries/system-context/zh-CN/example.md"
-    },
-    {
-      "document_class": "design",
-      "name": "sensor-interaction-flow",
-      "layer": null,
-      "template_id": "interaction-flow",
-      "language": "en",
-      "metadata": {
-        "title": "Aster current-reading interaction flow",
-        "status": "fictional-example",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "purpose": {
-          "anchor": "D100",
-          "content": "The design explains the ordering for one current-reading request, including validation and timeout behavior rather than static schema details.",
-          "fields": {
-            "design_subject": "Synchronous request/validation/response flow between Controller and Sensor with one timeout alternate.",
-            "requirements_links": "Latest-reading query, explicit invalid-input rejection, and no-fabricated-value requirements drive the flow."
-          }
-        },
-        "participants": {
-          "anchor": "D101",
-          "content": "Controller originates ReadRequest, Sensor checks sensorId and buffer state, and the operation boundary returns ReadingResponse or an explicit outcome.",
-          "fields": {
-            "participants": "Controller is the requester; Sensor is the provider; RingBuffer is an internal read-only participant, not an external actor.",
-            "interfaces": "ReadRequest carries sensorId. ReadingResponse carries exactly one of Reading, NOT_READY, UNKNOWN_SENSOR or TIMEOUT; an error carries no Reading value."
-          }
-        },
-        "flow": {
-          "anchor": "D102",
-          "content": "The numbered flow is request, validation, buffer read, then response; timeout cannot produce a ReadingResponse after the deadline.\n\n![Aster request and response ordering](assets/interaction-flow.svg)\n\n> **Figure D102-1 — Aster request and response ordering.**  \n> **Question:** In what order do request, validation, response, and timeout occur?  \n> **Model view:** Example::InteractionFlow  \n> **Companions:** The operation-contract and alternate-flow tables.  \n> **Status:** renderable-now; designed-only  \n> **Reading:** Controller sends ReadRequest, Sensor validates the request, then returns ReadingResponse; the dashed timeout path returns no reading.  \n> **Limits:** The view is fictional and omits transport encoding, authentication, and precise timeout duration.\n",
-          "fields": {
-            "interactions": "Controller sends ReadRequest, Sensor validates sensorId, reads newest valid Reading, and sends ReadingResponse.",
-            "ordering": "Validation precedes buffer access, buffer access precedes response, and timeout terminates the attempt without a value response.",
-            "diagram_decisions": "[{\"concern\":\"interaction-ordering\",\"applies\":true,\"choice\":\"figure\",\"rationale\":\"Numbered arrows and lifelines make request, validation, response, and timeout order explicit.\",\"asset\":\"assets/interaction-flow.svg\",\"model_view\":\"Example::InteractionFlow\"}]"
-          }
-        },
-        "alternates": {
-          "anchor": "D103",
-          "content": "UNKNOWN_SENSOR returns before buffer access; empty history returns NOT_READY. At the deadline the operation boundary emits one ReadingResponse(TIMEOUT) without a Reading and discards any later provider result. It never retimestamps an old value.",
-          "fields": {
-            "alternate_flows": "UNKNOWN_SENSOR skips reading, NOT_READY denotes empty history, and TIMEOUT is the single error ReadingResponse emitted at the deadline; later provider responses are suppressed.",
-            "error_behavior": "Errors are explicit outcomes and never mutate history or turn an old value into a newly timestamped reading."
-          }
-        },
-        "constraints": {
-          "anchor": "D104",
-          "content": "This read-only, single-request design excludes concurrent retries, authentication and retransmission. Each request has at most one terminal ReadingResponse, including the deadline TIMEOUT error; after that outcome no late provider response or fallback value may be forwarded.",
-          "fields": {
-            "behavior": "One request produces at most one terminal outcome and never changes buffer contents or reading timestamps.",
-            "constraints": "No response after a terminal outcome, history mutation, implicit retry or substitute measurement; the deadline TIMEOUT error itself is permitted."
-          }
-        },
-        "projection": {
-          "anchor": "D105",
-          "content": "Planned tests compare event order and unique terminal outcomes against the fictional language-side interaction prose on this page. Example::InteractionFlow is only an empty named view declaration, not behavior evidence. Source unit names remain proposed allocations.",
-          "fields": {
-            "source_projection": "RequestHandler, RequestValidator, ReadLatestExporter, and a controllable timeout are intended design units.",
-            "verification_links": "Ordered success, unknown-sensor, empty-history, and timeout event-sequence cases are planned checks."
-          }
-        }
-      },
-      "expected_document": "catalog/entries/interaction-flow/en/example.md"
-    },
-    {
-      "document_class": "design",
-      "name": "sensor-interaction-flow-zh",
-      "layer": null,
-      "template_id": "interaction-flow",
-      "language": "zh-CN",
-      "metadata": {
-        "title": "虚构 Aster 当前读数交互流程",
-        "status": "虚构示例",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "purpose": {
-          "anchor": "D11000",
-          "content": "本设计说明一次当前读数请求的顺序，包括标识验证、缓存读取和超时行为，而非静态数据结构。主问题是一次请求如何在不同条件下恰好产生一个明确的终止结果。",
-          "fields": {
-            "design_subject": "Controller 与 Sensor 之间的同步请求、验证和响应流程，以及一个超时备选路径。",
-            "requirements_links": "最新值查询、明确拒绝无效输入以及不得虚构读数的需求驱动该交互设计。"
-          }
-        },
-        "participants": {
-          "anchor": "D11001",
-          "content": "Controller 发起 ReadRequest，Sensor 检查 sensorId 和缓存状态，操作边界最终返回 ReadingResponse 或明确错误。RingBuffer 是内部只读参与者，不应被误画为外部调用方。",
-          "fields": {
-            "participants": "Controller 是请求方，Sensor 是提供方，RingBuffer 仅作为内部只读参与者。",
-            "interfaces": "ReadRequest 携带 sensorId；ReadingResponse 恰好携带 Reading、NOT_READY、UNKNOWN_SENSOR 或 TIMEOUT 之一，错误结果不携带 Reading 值。"
-          }
-        },
-        "flow": {
-          "anchor": "D11002",
-          "content": "主流程严格按以下顺序执行：第一，Controller 发送 ReadRequest；第二，Sensor 验证 sensorId；第三，验证成功后读取最新有效 Reading；第四，操作边界返回 ReadingResponse。超时终止当前尝试，截止时间之后不得再产生读数响应。\n\n本例只有一条主路径和三个明确终止分支，有序文字已经完整表达时序，因此不增加序列图。",
-          "fields": {
-            "interactions": "Controller 发送 ReadRequest，Sensor 验证 sensorId 并读取最新有效 Reading，随后返回 ReadingResponse。",
-            "ordering": "验证先于缓存访问，缓存访问先于响应，超时先于任何迟到结果并终止本次操作。",
-            "diagram_decisions": "[{\"concern\":\"interaction-ordering\",\"applies\":true,\"choice\":\"prose\",\"rationale\":\"一条主路径和三个终止分支可用编号顺序和禁止条件准确说明，无需额外序列图。\",\"asset\":null,\"model_view\":null}]"
-          }
-        },
-        "alternates": {
-          "anchor": "D11003",
-          "content": "UNKNOWN_SENSOR 在缓存访问前返回，空历史返回 NOT_READY。到达截止时间时，操作边界发出一次不携带 Reading 的 ReadingResponse(TIMEOUT)，并丢弃后续提供方结果，不得重新标记旧值的时间戳。",
-          "fields": {
-            "alternate_flows": "UNKNOWN_SENSOR 跳过读取，NOT_READY 表示空历史，TIMEOUT 是截止时间到达时发出的唯一错误 ReadingResponse；后续提供方响应均被抑制。",
-            "error_behavior": "所有错误都是明确终止结果，不修改历史，也不把旧值或新时间戳组合成替代读数。"
-          }
-        },
-        "constraints": {
-          "anchor": "D11004",
-          "content": "该只读单请求设计不覆盖并发重试、认证和重传。每次请求至多产生一个终止 ReadingResponse，包括截止时刻的 TIMEOUT 错误；终止后不得转发迟到的提供方响应或回退值。",
-          "fields": {
-            "behavior": "一次请求至多产生一个终止结果，并且不改变缓存内容、读数顺序或原始时间戳。",
-            "constraints": "禁止终止结果之后再响应、修改历史、隐式重试或返回替代测量值；截止时刻的 TIMEOUT 错误响应本身是允许的。"
-          }
-        },
-        "projection": {
-          "anchor": "D11005",
-          "content": "计划测试以本页虚构的语言侧交互文字为依据，比较事件顺序及终止结果唯一性。Example::InteractionFlow 仅为空的具名视图声明，不是行为证据；源码单元名称仍为拟议分配。",
-          "fields": {
-            "source_projection": "RequestHandler、RequestValidator、ReadLatestExporter 和可控超时器是预期设计单元。",
-            "verification_links": "计划检查包括有序成功、未知传感器、空历史和超时的事件序列及终止结果唯一性。"
-          }
-        }
-      },
-      "expected_document": "catalog/entries/interaction-flow/zh-CN/example.md"
-    },
-    {
-      "document_class": "interface",
-      "name": "sensor-operation-contract",
-      "layer": null,
-      "template_id": "operation-contract",
-      "language": "en",
-      "metadata": {
-        "title": "Aster getCurrentReading operation contract",
-        "status": "fictional-example",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "purpose": {
-          "anchor": "I100",
-          "content": "getCurrentReading returns the newest valid value for one known sensor without exposing history mutation or acting as a generic data schema.",
-          "fields": {
-            "boundary": "The operation is the public query boundary; validation, buffering, and controller orchestration remain internal or external respectively.",
-            "participants": "Controller invokes the operation and Aster export adapter executes it read-only."
-          }
-        },
-        "operation": {
-          "anchor": "I101",
-          "content": "The request contains only sensorId; success returns the current Reading and does not accept time ranges, writes, or arbitrary buffer indices.",
-          "fields": {
-            "operations": "getCurrentReading(sensorId) returns Reading, NOT_READY, UNKNOWN_SENSOR, or TIMEOUT and has no retry or mutation side effect.",
-            "data_shapes": "Request is {sensorId: string}; Reading is {sensorId, utcTimestamp, celsius, quality?} with finite numeric celsius."
-          }
-        },
-        "errors": {
-          "anchor": "I102",
-          "content": "Unknown identifiers return UNKNOWN_SENSOR before buffer access, empty history returns NOT_READY, and timeout returns no value or fallback timestamp.",
-          "fields": {
-            "error_behavior": "UNKNOWN_SENSOR, NOT_READY, and TIMEOUT are terminal outcomes; none creates, updates, or backdates a Reading.",
-            "invariants": "At most one terminal outcome per request, no history mutation, and success always returns the newest valid value at read time."
-          }
-        },
-        "compatibility": {
-          "anchor": "I103",
-          "content": "Version 1 returns three required fields; version 2 may add optional quality while preserving request shape, operation name, and all error meanings.",
-          "fields": {
-            "version_policy": "Major changes alter required fields or outcomes; optional response fields and additive documentation are minor compatible changes.",
-            "compatibility_policy": "Old callers may ignore quality and new callers must accept its absence; UNKNOWN_SENSOR and NOT_READY never change meaning."
-          }
-        },
-        "trace": {
-          "anchor": "I104",
-          "content": "The operation traces to Example::InteractionFlow and planned success, unknown, empty, timeout, and compatibility checks.",
-          "fields": {
-            "model_elements": "Example::InteractionFlow declares only an empty view name. The fictional language-side operation and interaction prose own the ordered behavior; the supplied model does not encode that sequence.",
-            "verification_links": "Success, unknown, empty, timeout, no-mutation, and version 1/2 response checks are planned verification cases."
-          }
-        }
-      },
-      "expected_document": "catalog/entries/operation-contract/en/example.md"
-    },
-    {
-      "document_class": "interface",
-      "name": "sensor-operation-contract-zh",
-      "layer": null,
-      "template_id": "operation-contract",
-      "language": "zh-CN",
-      "metadata": {
-        "title": "虚构 Aster getCurrentReading 操作契约",
-        "status": "虚构示例",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "purpose": {
-          "anchor": "I11300",
-          "content": "getCurrentReading 返回一个已知传感器的最新有效值，不暴露历史修改，也不承担通用数据模式文档的职责。该操作只定义查询边界及其可观察行为。",
-          "fields": {
-            "boundary": "操作是公共只读查询边界，验证和缓冲属于内部职责，控制器编排属于外部职责。",
-            "participants": "Controller 调用操作，Aster 导出适配器以只读方式执行。"
-          }
-        },
-        "operation": {
-          "anchor": "I11301",
-          "content": "请求仅包含 sensorId，成功时返回当前 Reading，不接受时间范围、写入参数或任意缓存索引。操作不包含自动重试，也不产生历史修改副作用。",
-          "fields": {
-            "operations": "getCurrentReading(sensorId) 返回 Reading、NOT_READY、UNKNOWN_SENSOR 或 TIMEOUT，且无重试或修改副作用。",
-            "data_shapes": "请求为 {sensorId: string}；Reading 为 {sensorId, utcTimestamp, celsius, quality?}，其中 celsius 必须为有限数。"
-          }
-        },
-        "errors": {
-          "anchor": "I11302",
-          "content": "未知标识在访问缓存前返回 UNKNOWN_SENSOR，空历史返回 NOT_READY，超时返回 TIMEOUT 且不附带数值或回退时间戳。三类结果均终止请求且不创建或回填 Reading。",
-          "fields": {
-            "error_behavior": "UNKNOWN_SENSOR、NOT_READY 和 TIMEOUT 均为终止结果，不得创建、更新或回填 Reading。",
-            "invariants": "每次请求至多一个终止结果，历史不得改变，成功响应必须是读取时刻最新的有效值。"
-          }
-        },
-        "compatibility": {
-          "anchor": "I11303",
-          "content": "版本 1 返回三个必填字段，版本 2 可增加可选 quality，同时保持请求结构、操作名称和全部错误含义。旧调用方可忽略新增字段，新调用方必须接受其缺省。",
-          "fields": {
-            "version_policy": "改变必填字段或结果语义属于主版本变化，增加可选响应字段和补充文档属于兼容的次版本变化。",
-            "compatibility_policy": "旧调用方可以忽略 quality，新调用方必须接受 quality 缺省，UNKNOWN_SENSOR 和 NOT_READY 的含义不得改变。"
-          }
-        },
-        "trace": {
-          "anchor": "I11304",
-          "content": "操作追踪到 Example::InteractionFlow 以及计划中的成功、未知、空历史、超时和兼容性检查。该追踪规定应验证的行为范围，不表示检查已经执行。",
-          "fields": {
-            "model_elements": "Example::InteractionFlow 仅声明一个空视图名称。顺序行为由虚构的语言侧操作及交互文字规定，所提供模型并未编码该顺序。",
-            "verification_links": "计划验证包括成功、未知、空历史、超时、无修改以及版本 1 和版本 2 的响应检查。"
-          }
-        }
-      },
-      "expected_document": "catalog/entries/operation-contract/zh-CN/example.md"
-    },
-    {
       "document_class": "verification",
-      "name": "sensor-verification-test-plan",
-      "layer": null,
-      "template_id": "verification-test-plan",
+      "name": "pulsecore-verification",
+      "template_id": "verification-plan",
       "language": "en",
       "metadata": {
-        "title": "Aster outage and cadence test plan",
-        "status": "fictional-example",
+        "title": "PulseCore Planned Verification Strategy",
+        "status": "planned",
         "revision": "1",
         "model_sources": [
-          "mbse/model/example.sysml"
-        ]
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "Scope",
+            "target": "#V01"
+          },
+          {
+            "label": "Oracles & Limits",
+            "target": "#V02"
+          },
+          {
+            "label": "Planned Cases",
+            "target": "#V03"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements.md#R02"
+          ],
+          "design": [
+            "docs/design/pulseir-opset.md#D04"
+          ]
+        }
       },
       "sections": {
         "scope": {
-          "anchor": "V100",
-          "content": "The plan tests 60-second cadence and latest-valid behavior during a controller outage; it does not record an executed result or substitute review for execution.",
-          "fields": {
-            "requirements_links": "The cadence and latest-valid requirements define observable acceptance for these planned cases.",
-            "design_links": "Collector, RingBuffer, Exporter, and fake-clock interfaces identify the units under test."
-          }
+          "anchor": "V01",
+          "content": "This document specifies **planned** verification methods, oracles, and pass criteria for `PulseCore`. Executed test runs, exact commit hashes, and verdicts belong in immutable operational records—listing a case here never implies execution.\n\n**Product Acceptance Bar:** Across the reference model suite, `PulseCore` must match baseline pass rate, inference latency, and numerical accuracy while meeting compile-time and cache-reuse targets."
         },
         "methods": {
+          "anchor": "V02",
+          "content": "| Tier | Environment | Oracle / Ground Truth | Honest Limits (What This Tier Cannot Prove) |\n| --- | --- | --- | --- |\n| **Static Audit** | Host CI (`x86_64`) | Header include graph, ELF exported symbol table, SysML/doc trace checks. | Cannot prove runtime correctness, performance, or hardware behavior. |\n| **Unit & IR Gates** | Host (`x86_64`) & ARM64 | `OpRegistry` schema fixtures, `TargetOpRegistry` matrices, `FP64` reference forward. | Cannot prove SoC DMA timing, cache coherency, or driver stability. |\n| **Cross-Arch Cache** | Host (`x86_64`) + ARM64 | Bit-exact SHA-256 comparison of `.pmc`/`.pwpk` outputs and fault-injection probes. | Requires real target hardware for execution latency validation. |\n| **Target Hardware** | Authorized target SoC board | Reference baseline outputs (cosine/max-abs tolerance) and steady-state latency counters. | Runs only with explicit hardware authorization; gated behind Layers 1–2. |"
+        },
+        "cases": {
+          "anchor": "V03",
+          "content": "| Case ID | Linked Req | Environment | Inputs & Procedure | Measurable Pass Criterion | Status |\n| --- | --- | --- | --- | --- | --- |\n| `VER-IR-01` | `REQ-04` | Static Audit | Scan `include/pulse/` and `src/internal/` headers and linked symbol tables. | Zero vendor headers, zero chip constants, only `pulse_*` exported symbols. | Planned |\n| `VER-IR-02` | `REQ-01` | Unit | Feed missing-slot, invalid-attr, and shape-mismatch models into `IrVerifier`. | 100% reject at Gate 2 with exact failing `op_name` and diagnostic code. | Planned |\n| `VER-IR-03` | `REQ-01` | Unit | Register two SoC plugins simultaneously and submit unsupported dtype combinations. | Correct per-SoC accept/reject matrix with zero cross-plugin state bleed. | Planned |\n| `VER-DYN-01` | `REQ-02` | Unit + Board | Run dynamic-shape `If/Else` graph across 4 resolutions and alternating branches. | Untaken branch has 0 compile calls; repeat shapes take cache-hit path cleanly. | Planned |\n| `VER-CACHE-01` | `REQ-03` | Host + ARM64 | Cross-compile on x86_64 and JIT-compile on ARM64; inject major-version mismatch. | 100% identical SHA-256 digests; online mode recompiles cleanly; AOT-only fails fast. | Planned |"
+        }
+      },
+      "expected_document": "catalog/entries/verification-plan/en/example.md"
+    },
+    {
+      "document_class": "verification",
+      "name": "pulsecore-verification-zh",
+      "template_id": "verification-plan",
+      "language": "zh-CN",
+      "metadata": {
+        "title": "PulseCore 计划验证策略与用例",
+        "status": "planned",
+        "revision": "1",
+        "model_sources": [
+          "mbse/model/pulsecore.sysml"
+        ],
+        "related_links": [
+          {
+            "label": "验证范围",
+            "target": "#V101"
+          },
+          {
+            "label": "环境与基准",
+            "target": "#V102"
+          },
+          {
+            "label": "计划用例",
+            "target": "#V103"
+          }
+        ],
+        "trace": {
+          "requirements": [
+            "docs/requirements/pulsecore-requirements-zh.md#R102"
+          ],
+          "design": [
+            "docs/design/pulseir-opset-zh.md#D104"
+          ]
+        }
+      },
+      "sections": {
+        "scope": {
           "anchor": "V101",
-          "content": "Deterministic demonstration drives twelve samples and a two-minute outage while recording every accepted value and exported response.",
-          "fields": {
-            "methods": "Use a scheduled demonstration, FIFO boundary analysis, and exact output comparison rather than inspection alone.",
-            "environment": "Use fake UTC time, an in-memory buffer, a scripted valid probe, and a controllable controller-connection flag."
-          }
-        },
-        "cases": {
-          "anchor": "V102",
-          "content": "This planned case starts at fake UTC T0 = 2026-01-01T00:00:00Z with empty buffer and connected controller. At T0+60n seconds inject 20.0+(n-1)/10 Celsius, n=1..12. Process tick 10 first, then disconnect immediately at T0+600 seconds. Continue ticks 11 and 12 while disconnected; reconnect at T0+720 seconds only after tick 12.\n\n| Observation | Planned oracle |\n| --- | --- |\n| Query at T0+601, during outage | No remote Reading response; buffer retains 20.0..20.9 with original UTC timestamps. |\n| Query at T0+661, after tick 11 | No remote Reading response; local buffer retains 20.1..21.0. |\n| Inspect after tick 12, before reconnect | Buffer retains 20.2..21.1, timestamps T0+180..720 in 60-second steps. |\n| Remote query T0+721, after reconnect | Return 21.1 and original timestamp 2026-01-01T00:12:00Z; history remains unchanged. |",
-          "fields": {
-            "inputs": "Use exactly the initial state, twelve tick/value pairs, tick-10 disconnect, post-tick-12 reconnect and queries in the case table.",
-            "procedure": "Apply the declared event ordering, record every tick and buffer state, issue both outage queries and the recovery query, then compare original timestamps and suppression with the table.",
-            "expected_results": "Twelve timestamps are 60 seconds apart, the buffer holds 20.2–21.1, and final export returns 21.1 with its exact UTC timestamp."
-          }
-        },
-        "criteria": {
-          "anchor": "V103",
-          "content": "Pass requires exact cadence, exact retained values and order, no export during outage, and exact latest-valid response after recovery; all remain planned expectations.",
-          "fields": {
-            "pass_criteria": "No missed tick, ten retained values are exactly 20.2–21.1, outage exports are suppressed, and recovery returns only 21.1.",
-            "trace_matrix": "Cadence maps to tick records, FIFO to retained history, latest-valid to recovery response, and read-only export to unchanged timestamps."
-          }
-        },
-        "limits": {
-          "anchor": "V104",
-          "content": "The plan does not measure real scheduler jitter, physical sensor accuracy, network behavior, or multi-controller concurrency.",
-          "fields": {
-            "unexecuted_cases": "Every case is unexecuted in this fictional document; no transcript or observed outcome is asserted.",
-            "residual_risks": "Deterministic simulation cannot demonstrate embedded timing, hardware faults, transport security, or production load behavior."
-          }
-        }
-      },
-      "expected_document": "catalog/entries/verification-test-plan/en/example.md"
-    },
-    {
-      "document_class": "verification",
-      "name": "sensor-verification-test-plan-zh",
-      "layer": null,
-      "template_id": "verification-test-plan",
-      "language": "zh-CN",
-      "metadata": {
-        "title": "虚构 Aster 中断与采样周期测试计划",
-        "status": "虚构示例",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "scope": {
-          "anchor": "V11500",
-          "content": "本计划检验 60 秒采样周期和控制器中断期间的最新有效值行为，不记录任何执行结果，也不以评审代替测试。被测对象仅限于 Collector、RingBuffer、Exporter 及其可控时钟接口。",
-          "fields": {
-            "requirements_links": "采样周期和最新有效值需求定义这些计划用例的可观察验收依据。",
-            "design_links": "Collector、RingBuffer、Exporter 和虚拟时钟接口标识被测单元及其协作边界。"
-          }
+          "content": "本文定义 `PulseCore` 的**计划态**验证方法、基准依据（Oracle）与通过门禁。实际执行命令、实测日志、测试 Commit 与结论均归属不可变执行记录，本文登记的任何用例均不代表已执行通过。\n\n**产品级验收标准：** 在标准参考模型集上，通过率、推理性能与数值精度均与基线对齐，同时达成编译耗时与缓存复用目标。"
         },
         "methods": {
-          "anchor": "V11501",
-          "content": "确定性演示将驱动十二个样本和一次两分钟中断，并记录每个被接受值和每次导出响应。该方法通过受控时序排除真实调度抖动，以便单独检验周期逻辑和 FIFO 边界。",
-          "fields": {
-            "methods": "采用计划演示、FIFO 边界分析和精确输出比较，不以单纯代码检查代替行为执行。",
-            "environment": "使用虚拟 UTC 时间、内存缓存、脚本化有效探头和可控控制器连接标志。"
-          }
+          "anchor": "V102",
+          "content": "| 验证层级 | 运行环境 | 基准依据（Oracle） | 诚实局限（本层无法证明） |\n| --- | --- | --- | --- |\n| **静态审计** | 宿主机 CI（`x86_64`） | 头文件依赖图、ELF 导出符号表、SysML 与文档追溯校验。 | 无法证明运行期行为、数值精度与硬件表现。 |\n| **单测与 IR 门禁** | 宿主机（`x86_64`）与 ARM64 | `OpRegistry` 负向样本、`TargetOpRegistry` 矩阵与 `FP64` 参考前向。 | 无法证明片上 DMA 时序、Cache 一致性与驱动稳定性。 |\n| **跨架构缓存校验** | 宿主机 + ARM64 | `.pmc`/`.pwpk` SHA-256 逐字节比对与版本故障注入。 | 仍需目标真机验证执行耗时。 |\n| **目标真机回归** | 获授权目标板端 | 参考基线输出（余弦/最大绝对误差容差）与稳态性能计数器。 | 仅在获授权时执行，且须先通过前两层离线校验。 |"
         },
         "cases": {
-          "anchor": "V11502",
-          "content": "本计划用例从虚拟 UTC 时刻 T0 = 2026-01-01T00:00:00Z、空缓存和已连接的控制器开始。在 T0+60n 秒注入 20.0+(n-1)/10 摄氏度，n=1..12。先处理第 10 次 tick，再于 T0+600 秒立即断开连接；断开期间继续处理第 11 和第 12 次 tick，仅在 T0+720 秒的第 12 次 tick 处理完成后重连。\n\n| 观察时刻 | 计划判据 |\n| --- | --- |\n| T0+601 秒，中断期间查询 | 不产生远程 Reading 响应；缓存保留 20.0..20.9 及原始 UTC 时间戳。 |\n| T0+661 秒，第 11 次 tick 后查询 | 不产生远程 Reading 响应；本地缓存保留 20.1..21.0。 |\n| 第 12 次 tick 后、重连前检查 | 缓存保留 20.2..21.1，时间戳为 T0+180..720，步长 60 秒。 |\n| T0+721 秒，重连后远程查询 | 返回 21.1 和原始时间戳 2026-01-01T00:12:00Z，历史不变。 |",
-          "fields": {
-            "inputs": "严格采用用例表的初始状态、十二组 tick 与数值、第 10 次 tick 后断开、第 12 次 tick 后重连及规定查询。",
-            "procedure": "按规定顺序施加事件，记录每次 tick 和缓存状态，发出两次中断查询及恢复查询，再依表比较原始时间戳和响应抑制。",
-            "expected_results": "十二个时间戳依次相差 60 秒，缓存保留 20.2–21.1，最终导出仅返回 21.1 及其原始 UTC 时间戳。"
-          }
-        },
-        "criteria": {
-          "anchor": "V11503",
-          "content": "通过要求采样周期、保留值及顺序、故障期间导出抑制和恢复后的最新值响应均精确符合预期。上述内容均是计划判定条件，不是本例已经观察到的结果。",
-          "fields": {
-            "pass_criteria": "不得遗漏时钟步长，十项保留值必须恰为 20.2–21.1，中断期间不得导出，恢复后只能返回 21.1。",
-            "trace_matrix": "周期需求映射到时钟记录，FIFO 映射到保留历史，最新有效值映射到恢复响应，只读导出映射到时间戳不变性。"
-          }
-        },
-        "limits": {
-          "anchor": "V11504",
-          "content": "本计划不测量真实调度抖动、物理传感器精度、网络行为或多控制器并发。确定性模拟未覆盖的条件必须作为残余风险保留。",
-          "fields": {
-            "unexecuted_cases": "本虚构文档中的全部用例均未执行，不提供任何转录或观察结果。",
-            "residual_risks": "确定性模拟不能证明嵌入式时序、硬件故障、传输安全或生产负载行为。"
-          }
+          "anchor": "V103",
+          "content": "| 用例编号 | 关联需求 | 环境 | 输入与步骤 | 可测通过标准 | 状态 |\n| --- | --- | --- | --- | --- | --- |\n| `VER-IR-01` | `REQ-04` | 静态审计 | 扫描 `include/pulse/`、`src/internal/` 头文件与动态库导出符号表。 | 零厂商头、零单芯片常量，仅导出 `pulse_*` 符号。 | 计划中 |\n| `VER-IR-02` | `REQ-01` | 单测 | 向 `IrVerifier` 输入缺失槽位、非法属性与形状冲突模型。 | 100% 在 Gate 2 被拦截并报出精确 `op_name` 与错误码。 | 计划中 |\n| `VER-IR-03` | `REQ-01` | 单测 | 同时注册两个芯片插件并输入非法数制组合。 | 按插件独立裁决通过/拒绝，零跨插件状态污染。 | 计划中 |\n| `VER-DYN-01` | `REQ-02` | 单测 + 真机 | 在 4 档分辨率与交替 `If/Else` 分支下运行动态图。 | 未命中分支编译次数为 0；重复形状稳定走`缓存命中`。 | 计划中 |\n| `VER-CACHE-01` | `REQ-03` | 双端 | 对比 x86_64 AOT 与 ARM64 JIT 产物并注入主版本不兼容文件。 | SHA-256 100% 逐字节一致；在线模式安全重编，只读 AOT 立即报错。 | 计划中 |"
         }
       },
-      "expected_document": "catalog/entries/verification-test-plan/zh-CN/example.md"
-    },
-    {
-      "document_class": "api-design",
-      "name": "create-run",
-      "layer": "core",
-      "template_id": "generic-api-design",
-      "language": "en",
-      "metadata": {
-        "title": "Fictional api design example",
-        "status": "designed-only",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "purpose": {
-          "anchor": "U2000",
-          "content": "This function example defines an in-memory boundary with no execution claim.",
-          "fields": {
-            "api_identity": "Example::create_run",
-            "api_kind": "function",
-            "layer": "core",
-            "purpose": "Construct an in-memory run for a validated plan."
-          }
-        },
-        "contract": {
-          "anchor": "U2001",
-          "content": "Invalid inputs are refused before a run is constructed.",
-          "fields": {
-            "declaration": "`create_run(plan: Plan) -> Result<Run, InvalidPlan>`",
-            "inputs": "One caller-owned plan with a nonempty ordered stage list.",
-            "outputs": "A new run at its first stage; ownership transfers to the caller.",
-            "errors": "InvalidPlan when the stage list is empty or repeats an identifier.",
-            "side_effects": "Not applicable: this fictional function does not persist data or invoke callbacks."
-          }
-        },
-        "behavior": {
-          "anchor": "U2002",
-          "content": "The stated invariant constrains the fictional transition.",
-          "fields": {
-            "behavior": "Validate the plan, then construct the initial run.",
-            "invariants": "An invalid plan never produces a run.",
-            "constraints": "The caller serializes access; concurrency is outside this example."
-          }
-        },
-        "trace": {
-          "anchor": "U2003",
-          "content": "The context model and planned cases are review inputs, not proof of implementation.",
-          "fields": {
-            "model_realization_or_reason": "Language-side helper; package Example supplies participant context only and declares no realization of create_run.",
-            "source_projection": "src/example/factory.rs is a proposed implementation location, not an existing artifact.",
-            "requirements_links": "Requirement allocation remains an author review item; this example claims no approved requirement.",
-            "design_links": "The declaration and behavior sections on this page own the fictional contract.",
-            "verification_links": "Planned cases cover empty plans, repeated stages, and first-stage initialization; none has executed."
-          }
-        },
-        "limits": {
-          "anchor": "U2004",
-          "content": "The status is designed-only; no acceptance result is supplied.",
-          "fields": {
-            "unresolved_items": "Concurrency and durable recovery remain outside the fictional example."
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-api-design/en/example.md"
-    },
-    {
-      "document_class": "api-design",
-      "name": "create-run-zh",
-      "layer": "core",
-      "template_id": "generic-api-design",
-      "language": "zh-CN",
-      "metadata": {
-        "title": "虚构 create_run API 设计（仅设计）",
-        "status": "虚构示例；仅设计",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "purpose": {
-          "anchor": "U13600",
-          "content": "本函数示例定义一个内存中的运行构造边界，不包含任何执行或持久化声明。API 的责任是依据经过验证的计划产生初始运行对象，其他生命周期职责不在此扩展。",
-          "fields": {
-            "api_identity": "Example::create_run",
-            "api_kind": "function",
-            "layer": "core",
-            "purpose": "根据有效 Plan 构造位于第一个阶段的内存 Run，并将结果所有权移交给调用方。"
-          }
-        },
-        "contract": {
-          "anchor": "U13601",
-          "content": "函数在构造任何运行对象之前拒绝无效输入，因此验证失败不会产生部分初始化结果，也不会触发回调或持久化副作用。",
-          "fields": {
-            "declaration": "`create_run(plan: Plan) -> Result<Run, InvalidPlan>`",
-            "inputs": "一个由调用方拥有、阶段列表非空且顺序确定的 Plan。",
-            "outputs": "一个位于第一阶段的新 Run，其所有权移交给调用方。",
-            "errors": "阶段列表为空或阶段标识重复时返回 InvalidPlan。",
-            "side_effects": "不适用：本虚构函数只构造内存值，不持久化数据，也不调用外部回调。"
-          }
-        },
-        "behavior": {
-          "anchor": "U13602",
-          "content": "行为顺序为先验证计划，再构造初始运行。该顺序形成明确不变量：任何无效计划都不能产生 Run，调用方负责串行化访问。",
-          "fields": {
-            "behavior": "先验证 Plan 的阶段列表和标识唯一性，再构造初始 Run。",
-            "invariants": "无效 Plan 永远不产生 Run，有效结果始终从第一个阶段开始。",
-            "constraints": "调用方负责串行化访问，并发执行和共享状态协调超出本示例范围。"
-          }
-        },
-        "trace": {
-          "anchor": "U13603",
-          "content": "背景模型和计划用例仅作为设计评审输入。Example 提供边界上下文，但不被宣称为本函数的模型实现；预期源码路径也不证明文件已经存在。",
-          "fields": {
-            "model_realization_or_reason": "语言侧辅助函数；Example 包仅提供参与者背景，并未声明 create_run 的模型实现。",
-            "source_projection": "src/example/factory.rs 是拟议实现位置，不是现存制品或完成声明。",
-            "requirements_links": "需求分配仍待作者评审，本示例不宣称任何已批准需求。",
-            "design_links": "本页的声明与行为章节拥有该虚构 API 的设计契约。",
-            "verification_links": "计划用例覆盖空计划、重复阶段和首阶段初始化，均未执行。"
-          }
-        },
-        "limits": {
-          "anchor": "U13604",
-          "content": "当前状态仅为设计，未提供验收结果。并发访问和持久恢复需要独立需求与设计，不能由内存构造函数推导。",
-          "fields": {
-            "unresolved_items": "并发语义、持久恢复和真实需求分配仍超出本虚构示例。"
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-api-design/zh-CN/example.md"
-    },
-    {
-      "document_class": "flow-index",
-      "name": "sample-flow",
-      "layer": null,
-      "template_id": "generic-flow-index",
-      "language": "en",
-      "metadata": {
-        "title": "Fictional flow index example",
-        "status": "designed-only",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "scope": {
-          "anchor": "D2010",
-          "content": "Read the three linked pages for the separate responsibilities.",
-          "fields": {
-            "flow_scope": "The fictional sample flow validates a request and records a review decision.",
-            "navigation_links": "[Definition](definition.md), [implementation](implementation.md), and [views](views.md)."
-          }
-        },
-        "trace": {
-          "anchor": "D2011",
-          "content": "The context model and planned cases are review inputs, not proof of implementation.",
-          "fields": {
-            "model_elements": "Package Example supplies participant context only; it declares no sample-flow realization.",
-            "requirements_links": "Requirement allocation remains an author review item; this example claims no approved requirement.",
-            "verification_links": "Planned cases cover empty plans, repeated stages, and first-stage initialization; none has executed.",
-            "unresolved_items": "Concurrency and durable recovery remain outside the fictional example."
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-flow-index/en/example.md"
-    },
-    {
-      "document_class": "flow-index",
-      "name": "sample-flow-zh",
-      "layer": null,
-      "template_id": "generic-flow-index",
-      "language": "zh-CN",
-      "metadata": {
-        "title": "虚构 sample-flow 流程索引（仅设计）",
-        "status": "虚构示例；仅设计",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "scope": {
-          "anchor": "D13710",
-          "content": "sample-flow 是用于说明文档分工的虚构流程，其目标是验证请求并记录评审决定。读者应通过以下三个链接分别阅读行为定义、实现分配和视图适用性，而不是在索引页查找全部细节。",
-          "fields": {
-            "flow_scope": "虚构 sample-flow 负责验证请求并记录一项评审决定，不包含真实执行历史。",
-            "navigation_links": "[流程定义](definition.md)、[实现分配](implementation.md) 和 [视图与适用性](views.md)。"
-          }
-        },
-        "trace": {
-          "anchor": "D13711",
-          "content": "Example 仅提供背景边界，计划用例仅说明后续验证方向。索引页不声称流程模型实现、需求批准或任何执行结果。",
-          "fields": {
-            "model_elements": "Example 包仅提供参与者背景，并未声明 sample-flow 的模型实现。",
-            "requirements_links": "需求分配仍待作者评审，本示例不宣称已批准需求。",
-            "verification_links": "计划用例覆盖空计划、重复阶段和首阶段初始化，均未执行。",
-            "unresolved_items": "并发语义、持久恢复和真实需求分配仍超出本虚构索引。"
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-flow-index/zh-CN/example.md"
-    },
-    {
-      "document_class": "flow-definition",
-      "name": "sample-flow",
-      "layer": null,
-      "template_id": "generic-flow-definition",
-      "language": "en",
-      "metadata": {
-        "title": "Fictional flow definition example",
-        "status": "designed-only",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "stages": {
-          "anchor": "D2020",
-          "content": "| Stage | Next stage and exit condition |\n| --- | --- |\n| Prepare | Review only after the request is readable and complete |\n| Review | Complete only after the designated caller judgment is recorded |\n\nPrepare collects and validates the request; Review assesses completeness and records the explicit decision. Input existence alone cannot establish review completion.",
-          "fields": {
-            "stages": "Prepare collects and validates the request; Review assesses completeness and records a decision.",
-            "transitions": "Prepare enters Review only after a readable, complete request; Review completes only after the designated caller judgment is recorded.",
-            "exit_gates": "Prepare requires a readable, complete request; Review requires an explicit judgment by the designated caller."
-          }
-        },
-        "behavior": {
-          "anchor": "D2021",
-          "content": "Factory initialization is a prerequisite. The flow then advances only through the declared stages when their exit gates are satisfied; initialization alone is not completion.",
-          "fields": {
-            "behavior": "Validate Plan and construct the first-stage Run, then execute stage input checks and guarded transitions in order.",
-            "invariants": "Invalid Plan produces no Run; incomplete Prepare cannot enter Review; absent recorded judgment cannot complete the flow."
-          }
-        },
-        "trace": {
-          "anchor": "D2022",
-          "content": "The context model and planned cases are review inputs, not proof of implementation.",
-          "fields": {
-            "model_elements": "Package Example supplies participant context only; it declares no sample-flow realization.",
-            "requirements_links": "Requirement allocation remains an author review item; this example claims no approved requirement.",
-            "verification_links": "Planned checks cover empty plans, repeated stages, first-stage initialization, rejection of incomplete Prepare and rejection of completion without recorded gate judgment; none has executed."
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-flow-definition/en/example.md"
-    },
-    {
-      "document_class": "flow-definition",
-      "name": "sample-flow-zh",
-      "layer": null,
-      "template_id": "generic-flow-definition",
-      "language": "zh-CN",
-      "metadata": {
-        "title": "虚构 sample-flow 流程定义（仅设计）",
-        "status": "虚构示例；仅设计",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "stages": {
-          "anchor": "D13820",
-          "content": "| 阶段 | 后续阶段与退出依据 |\n| --- | --- |\n| Prepare | 请求可读取且完整后才能进入 Review |\n| Review | 记录指定调用方的明确判断后才能结束 |\n\nPrepare 收集并验证请求，Review 评估完整性并记录明确决定。仅有输入存在不能证明评审已经完成。",
-          "fields": {
-            "stages": "Prepare 收集并验证请求，Review 评估完整性并记录决定。",
-            "transitions": "Prepare 仅在请求可读取且完整后进入 Review；Review 仅在记录指定调用方的明确判断后结束。",
-            "exit_gates": "Prepare 要求请求可读取且完整；Review 要求指定调用方提供明确判断。"
-          }
-        },
-        "behavior": {
-          "anchor": "D13821",
-          "content": "工厂初始化是前提。流程随后仅在退出门满足时按声明阶段推进；初始化本身不构成完成。",
-          "fields": {
-            "behavior": "验证 Plan 并构造首阶段 Run，随后按顺序执行阶段输入检查和受门控约束的转换。",
-            "invariants": "无效 Plan 不产生 Run；Prepare 未完成不得进入 Review；未记录判断不得完成流程。"
-          }
-        },
-        "trace": {
-          "anchor": "D13822",
-          "content": "Example 提供背景边界，需求分配仍待评审，计划用例用于覆盖空计划、重复阶段和首阶段初始化。当前定义不声明流程实现或执行证据。",
-          "fields": {
-            "model_elements": "Example 包仅提供参与者背景，并未声明 sample-flow 的模型实现。",
-            "requirements_links": "需求分配仍待作者评审，本示例不宣称已批准需求。",
-            "verification_links": "计划检查覆盖空计划、重复阶段、首阶段初始化、未完成 Prepare 的拒绝路径，以及缺少已记录门控判断时拒绝完成的路径，均未执行。"
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-flow-definition/zh-CN/example.md"
-    },
-    {
-      "document_class": "flow-implementation",
-      "name": "sample-flow",
-      "layer": null,
-      "template_id": "generic-flow-implementation",
-      "language": "en",
-      "metadata": {
-        "title": "Fictional flow implementation example",
-        "status": "designed-only",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "allocation": {
-          "anchor": "D2030",
-          "content": "Controller owns state and gate enforcement; Reviewer supplies a judgment without request-mutation access. Separating these permissions prevents review logic from bypassing stage conditions.",
-          "fields": {
-            "components": "Controller initiates work and maintains flow state and gates. Reviewer supplies a judgment and cannot mutate the request.",
-            "interfaces": "Controller passes a request identifier to Reviewer only in Review after readable, complete Prepare input; Reviewer returns a judgment that Controller records before completion. The interface grants no request-mutation access."
-          }
-        },
-        "projection": {
-          "anchor": "D2031",
-          "content": "Source allocation is planned and subject to implementation review.",
-          "fields": {
-            "behavior": "Validate Plan and construct initial Run; Controller then checks Prepare input, advances to Review only after its gate, invokes Reviewer in Review, records the designated judgment and completes only after that gate.",
-            "source_projection": "src/example/factory.rs is a proposed implementation location, not an existing artifact.",
-            "constraints": "The caller serializes access; concurrency is outside this example."
-          }
-        },
-        "trace": {
-          "anchor": "D2032",
-          "content": "The context model and planned cases are review inputs, not proof of implementation.",
-          "fields": {
-            "model_elements": "Package Example supplies participant context only; it declares no sample-flow realization.",
-            "verification_links": "Planned checks cover empty plans, repeated stages, first-stage initialization and invalid judgment-interface calls outside Review or without complete Prepare; verify no request mutation and no completion without a recorded judgment. None has executed.",
-            "unresolved_items": "Concurrency and durable recovery remain outside the fictional example."
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-flow-implementation/en/example.md"
-    },
-    {
-      "document_class": "flow-implementation",
-      "name": "sample-flow-zh",
-      "layer": null,
-      "template_id": "generic-flow-implementation",
-      "language": "zh-CN",
-      "metadata": {
-        "title": "虚构 sample-flow 实现分配（仅设计）",
-        "status": "虚构示例；仅设计",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "allocation": {
-          "anchor": "D13930",
-          "content": "Controller 拥有状态及门控执行职责，Reviewer 仅提供判断，不具备请求修改权限。该权限分离防止评审逻辑绕过阶段条件。",
-          "fields": {
-            "components": "Controller 发起工作并维护流程状态及门控；Reviewer 提供判断，不能修改请求。",
-            "interfaces": "Controller 仅在 Prepare 输入可读取且完整、流程进入 Review 后将请求标识交给 Reviewer；Reviewer 返回判断，由 Controller 在完成前记录。该接口不授予请求修改权限。"
-          }
-        },
-        "projection": {
-          "anchor": "D13931",
-          "content": "行为仍为先验证计划再构造初始运行，源码分配仅处于拟议状态。src/example/factory.rs 表示候选实现位置，不是仓库中已经存在的制品。",
-          "fields": {
-            "behavior": "先验证 Plan 并构造初始 Run；Controller 随后检查 Prepare 输入，仅在其门满足后进入 Review，在 Review 调用 Reviewer，记录指定判断，并仅在该门满足后完成。",
-            "source_projection": "src/example/factory.rs 是拟议实现位置，不是现存源码或完成声明。",
-            "constraints": "调用方负责串行化访问，并发、共享状态和持久恢复超出本示例。"
-          }
-        },
-        "trace": {
-          "anchor": "D13932",
-          "content": "Example 仅提供背景，计划用例用于评审实现分配是否保持流程定义。任何实现或验证结论都需要后续真实代码与执行证据。",
-          "fields": {
-            "model_elements": "Example 包仅提供参与者背景，并未声明 sample-flow 的模型实现。",
-            "verification_links": "计划检查覆盖空计划、重复阶段、首阶段初始化，以及在 Review 之外或 Prepare 未完成时调用判断接口的非法路径；核对请求不被修改，且未记录判断不得完成。均未执行。",
-            "unresolved_items": "并发语义、持久恢复、真实源码组织和需求分配仍待解决。"
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-flow-implementation/zh-CN/example.md"
-    },
-    {
-      "document_class": "flow-views",
-      "name": "sample-flow",
-      "layer": null,
-      "template_id": "generic-flow-views",
-      "language": "en",
-      "metadata": {
-        "title": "Fictional flow views example",
-        "status": "designed-only",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "coverage": {
-          "anchor": "D2040",
-          "content": "View applicability is decided by the author and remains subject to review.",
-          "fields": {
-            "view_coverage": "The stage table in definition.md#d2020 (Chinese: definition.md#d13820) owns stage order and exit conditions; responsibility prose in implementation.md#d2030 (Chinese: implementation.md#d13930) owns Controller/Reviewer allocation.",
-            "applicability_reasons": "A sequence figure is optional when interaction timing needs discussion; this example has no timing claim."
-          }
-        },
-        "views": {
-          "anchor": "D2041",
-          "content": "There is no figure to validate in this fictional input.",
-          "fields": {
-            "model_views": "Not applicable: package Example supplies participant context but declares no rendered sample-flow view.",
-            "figure_references": "Not applicable: this example uses prose and a stage table, without an SVG.",
-            "verification_links": "Planned review compares the referenced definition stage table with its stage/transition/gate fields for order and coverage, then compares implementation responsibility prose with Controller state/gate ownership and Reviewer permissions. Check that neither completion before judgment nor Reviewer mutation is allowed. SVG fidelity is inapplicable because no SVG is selected; no review has executed."
-          }
-        },
-        "limits": {
-          "anchor": "D2042",
-          "content": "The status is designed-only; no acceptance result is supplied.",
-          "fields": {
-            "unresolved_items": "Concurrency and durable recovery remain outside the fictional example."
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-flow-views/en/example.md"
-    },
-    {
-      "document_class": "flow-views",
-      "name": "sample-flow-zh",
-      "layer": null,
-      "template_id": "generic-flow-views",
-      "language": "zh-CN",
-      "metadata": {
-        "title": "虚构 sample-flow 视图与适用性（仅设计）",
-        "status": "虚构示例；仅设计",
-        "revision": "1",
-        "model_sources": [
-          "mbse/model/example.sysml"
-        ]
-      },
-      "sections": {
-        "coverage": {
-          "anchor": "D14040",
-          "content": "本例只需要解释两个阶段的先后顺序和 Controller 与 Reviewer 的职责，阶段表和连贯文字已经足够。是否采用视图由读者问题决定，而不是由流程角色页的形式要求决定。",
-          "fields": {
-            "view_coverage": "definition.md#d2020（中文：definition.md#d13820）的阶段表规定阶段顺序和退出条件；implementation.md#d2030（中文：implementation.md#d13930）的职责文字规定 Controller 与 Reviewer 分配。",
-            "applicability_reasons": "只有需要讨论交互时序时才考虑序列图；本示例没有时序声明，因此不增加序列图。"
-          }
-        },
-        "views": {
-          "anchor": "D14041",
-          "content": "输入未提供可渲染流程视图或 SVG，因此本例没有需要校验的图形。视图适用性和无图理由均保留在文档中，避免将缺省解释为遗漏。",
-          "fields": {
-            "model_views": "不适用：Example 包仅提供参与者背景，并未声明已渲染的 sample-flow 视图。",
-            "figure_references": "不适用：本例采用阶段表和职责文字，没有 SVG，也不声称图形验证结果。",
-            "verification_links": "计划评审将所指向定义页的阶段表与其阶段、转换及退出门字段逐项比较，核对顺序与覆盖；再将实现页的职责文字与 Controller 状态和门控所有权、Reviewer 权限进行比较。应核对未记录判断不得完成，Reviewer 不得修改请求。由于未选择 SVG，SVG 保真度不适用；尚未执行评审。"
-          }
-        },
-        "limits": {
-          "anchor": "D14042",
-          "content": "当前状态仅为设计，未提供验收结果。若后续加入并发、时序或持久恢复语义，需要重新评估视图适用性和验证范围。",
-          "fields": {
-            "unresolved_items": "并发、持久恢复和后续时序视图需求仍超出本虚构示例。"
-          }
-        }
-      },
-      "expected_document": "catalog/entries/generic-flow-views/zh-CN/example.md"
+      "expected_document": "catalog/entries/verification-plan/zh-CN/example.md"
     }
   ],
-  "coverage": {
-    "pack": "catalog/shared/mixed/coverage.md",
-    "target": "docs/design/mixed-coverage.md"
-  },
   "models": [
     {
-      "pack": "catalog/shared/mixed/mbse/model/example.sysml",
-      "target": "mbse/model/example.sysml"
+      "pack": "catalog/shared/mixed/mbse/model/pulsecore.sysml",
+      "target": "mbse/model/pulsecore.sysml"
     }
   ],
   "figures": [
     {
-      "pack": "catalog/shared/mixed/assets/system-context.svg",
-      "target": "docs/architecture/assets/system-context.svg",
-      "title": "Aster boundary and external exchanges",
-      "Question": "Which parts are inside Aster and what crosses its boundary?",
-      "Model view": "Example::SystemContext",
-      "Companions": "The external interface table and component-composition example.",
-      "Status": "renderable-now; designed-only",
-      "Reading": "AsterHub is inside the dashed boundary; Operator and WeatherService are outside, with readings leaving and calibration commands entering.",
-      "Limits": "The view shows context and exchange direction, not internal components, protocols, or deployment nodes.",
-      "language": "en"
-    },
-    {
-      "pack": "catalog/shared/mixed/assets/interaction-flow.svg",
-      "target": "docs/design/assets/interaction-flow.svg",
-      "title": "Aster current-reading request and response",
-      "Question": "In what order do request, validation, response, and timeout occur?",
-      "Model view": "Example::InteractionFlow",
-      "Companions": "The operation-contract and alternate-flow tables.",
-      "Status": "renderable-now; designed-only",
-      "Reading": "Controller sends ReadRequest, Sensor validates the request, then returns ReadingResponse; the dashed timeout path returns no reading.",
-      "Limits": "The view is fictional and omits transport encoding, authentication, and precise timeout duration.",
-      "language": "en"
+      "pack": "catalog/shared/mixed/assets/module-layering.svg",
+      "target": "docs/design/assets/module-layering.svg"
     }
   ]
 }

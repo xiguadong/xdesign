@@ -7,8 +7,11 @@
 //! the checkpoint library, or SQLite storage, and the web operator UI depends
 //! on flows, the checkpoint library and storage without being a flow.
 
+pub mod auth;
 pub mod checkpoint;
 pub mod core;
+pub mod dev_flow;
+pub mod pm;
 mod project_backend;
 pub mod simple_flow;
 pub mod storage;

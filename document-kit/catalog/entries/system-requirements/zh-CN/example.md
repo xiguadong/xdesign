@@ -1,60 +1,61 @@
-<!-- document-kit: profile=xdesign-sysml-docs@1.3.0 class=requirements template=system-requirements language=zh-CN contract=0000000000000000000000000000000000000000000000000000000000000000 digest-version=3 -->
-# 虚构 Aster 远程监测能力需求
+---
+document_kit:
+  profile: xdesign-sysml-docs@2.0.0
+  class: requirements
+  template: system-requirements
+  language: zh-CN
+  contract_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  digest_version: "4"
+status: proposed
+revision: "1"
+model_sources:
+  - mbse/model/pulsecore.sysml
+trace:
+  architecture:
+    - docs/architecture/pulsecore-overview-zh.md#B101
+  verification:
+    - docs/verification/pulsecore-verification-zh.md#V101
+---
 
-> 状态: 虚构示例 | 修订: 1 | 模型来源: `mbse/model/example.sysml`
+# PulseCore 后端系统需求规范
 
-<a id="R10600"></a>
+> 关联文档：[目标与非目标](#R101) | [系统需求](#R102) | [验收条件](#R103)
 
-## 1. 目的与范围
+<a id="R101"></a>
 
-**系统边界:** 能力包含本地传感、短期缓冲和远程读取；灌溉控制与长期分析由独立系统承担。
+## 1. 目标、范围与非目标
 
-<!-- document-kit:content:purpose:start -->
-Aster 为过去依赖人工读数的温室引入新的远程监测能力，目标是持续掌握环境状态，而非对既有接口做局部修改。能力范围包括本地感知、缓冲和远程读取，不包括自动灌溉或长期分析。
-<!-- document-kit:content:purpose:end -->
+<!-- document-kit:content:scope:start -->
+`PulseCore` 交付一套基于便携 C++17 的纯后端 NPU 编译器与独立异构运行时，统一支持板端 ARM64 实时编译（JIT）与服务端 x86_64 离线编译（AOT）。
 
-<a id="R10601"></a>
+**明确非目标（Non-Goals）**
 
-## 2. 需求
+- **不做量化与 PTQ 校准：** 量化由上游工具链完成，`PulseCore` 严格按输入模型声明的量化或浮点精度直接编译运行。
+- **不做静默 CPU 回退：** 未经调用方显式指定时，目标 NPU 不支持的算子一律 Fail-Fast 报错，杜绝静默回退掩盖性能劣化。
+<!-- document-kit:content:scope:end -->
 
-**规范性陈述:** 系统应提供 60 秒采样、UTC 时间戳、中断期间十项有效历史、最新值查询以及明确的无效数据拒绝行为。
+<a id="R102"></a>
 
-**依据:** 操作人员需要可信的当前状态和有限的故障追溯信息，授权边界与有限历史则控制实现复杂度和误用风险。
+## 2. 交付目标与系统需求
 
 <!-- document-kit:content:requirements:start -->
-系统应每分钟采样一次，在连接中断时保留最近十个有效读数，并向已授权控制器提供当前值和近期值。该能力以连续可见性为目标，同时避免把集线器扩展为控制或分析平台。
+| 编号 | 需求陈述 | 工程依据 |
+| --- | --- | --- |
+| `REQ-01` | 支持 `ONNX`、`Safetensors`、`GGUF` 导入，并在排程前执行声明式算子 Schema、符号形状与目标芯片数制校验。 | 消除「假设输入合法」隐患，在前端即给出定位到具体算子的报错信息。 |
+| `REQ-02` | 原生支持动态形状（`SymDim`）与 `If/Else` 惰性求值，跨形状复用共享 `.pwpk` 权重与 `.pmc` 缓存。 | 避免静态多 Batch 副本导致的编译耗时膨胀与存储浪费。 |
+| `REQ-03` | x86_64 离线 AOT 与 ARM64 板端 JIT 产出 `.pmc`/`.pwpk` 逐字节一致，且格式升级具备安全探测与降级重编能力。 | 支撑服务端预编分发与板端断电安全`缓存命中`运行。 |
+| `REQ-04` | 全部芯片能力表、数制矩阵、微码编码与驱动调用收口在版本化目标插件内。 | 确保扩展新芯片时通用编译核心与运行时零改动。 |
 <!-- document-kit:content:requirements:end -->
 
-<a id="R10602"></a>
+<a id="R103"></a>
 
-## 3. 验收条件
-
-**可测量条件:** 从空历史和虚拟 UTC 时刻 T0 = 2026-01-01T00:00:00Z 开始，在 T0+60n 秒注入 20.0+(n-1)/10，n=1..60。全部 59 个相邻间隔应为 60±0.1 秒，所有时间戳应等于对应的 UTC 时刻 T0+60n，一小时内应接受 60 个样本。第 58 次 tick 后断开连接，第 60 次 tick 后立即重连，期间继续采集；重连后的授权最新值及历史查询应返回最新值 25.9 和 2026-01-01T01:00:00Z，并按顺序返回 n=51..60 的 25.0..25.9 及原始时间戳。在独立重置用例中于 T0+60 秒注入 NaN，应拒绝该值且历史为空，查询返回 NOT_READY。
-
-**验证方法:** 使用虚拟 UTC 时钟和脚本探头执行规定计划，记录每次接受的 tick，比较精确时间戳、相邻周期及总数。重连后检查保留历史和授权最新值、历史查询响应，再从重置状态独立检查无效输入拒绝。全部条件均尚未执行。
+## 3. 可测验收条件与追溯
 
 <!-- document-kit:content:acceptance:start -->
-能力验收由周期采样演示、连接中断演示和授权查询演示共同构成。每项演示都必须产生可测量的输出，以下数值是计划准则而非已经观察到的能力结果。
+| 需求编号 | 可测验收条件 | 计划验证用例 |
+| --- | --- | --- |
+| `REQ-01` | 非法 Schema、形状冲突与芯片不支持数制负向用例 100% 在 Gate 1–3 被拦截并输出结构化诊断。 | `VER-IR-02`、`VER-IR-03`（`docs/verification/pulsecore-verification-zh.md#V103`） |
+| `REQ-02` | 未命中 `If/Else` 分支编译次数与分配字节均为 0；重复形状请求直接`缓存命中`跳过 Stage 5–7。 | `VER-DYN-01`（`docs/verification/pulsecore-verification-zh.md#V103`） |
+| `REQ-03` | x86_64 AOT 与 ARM64 JIT 产物 SHA-256 100% 逐字节一致；主版本不兼容缓存文件在线安全重编、只读 AOT 模式明确报错。 | `VER-CACHE-01`（`docs/verification/pulsecore-verification-zh.md#V103`） |
+| `REQ-04` | 静态头文件与符号审计确认 `include/pulse/` 与 `src/internal/` 零厂商 SDK 头文件与零单芯片常量。 | `VER-IR-01`（`docs/verification/pulsecore-verification-zh.md#V103`） |
 <!-- document-kit:content:acceptance:end -->
-
-<a id="R10603"></a>
-
-## 4. 模型与设计追踪
-
-**模型元素:** Example::Sensor、Example::Controller 和 Example::WeatherService 标识新能力的模型参与者。
-
-**设计链接:** Aster system-context 与读取管线设计拥有实现分配，需求仅保留外部可观察目标和约束。
-
-<!-- document-kit:content:trace:start -->
-新能力将分别由背景、组成、交互、数据、操作和验证制品细化，需求文档不复制这些制品的内部细节。模型参与者用于建立能力上下文，设计链接用于分配后续实现责任。
-<!-- document-kit:content:trace:end -->
-
-<a id="R10604"></a>
-
-## 5. 状态与限制
-
-**未决事项:** 控制器注册、凭据管理、长期存储和执行器安全性超出本虚构能力示例的范围。
-
-<!-- document-kit:content:limits:start -->
-控制器注册、授权机制、多年数据保留和执行器安全需求仍需独立分析。在这些事项解决前，本示例不能作为真实能力批准或生产部署的依据。
-<!-- document-kit:content:limits:end -->

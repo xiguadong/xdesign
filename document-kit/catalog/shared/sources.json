@@ -1,100 +1,37 @@
 {
   "sources": [
     {
-      "source_id": "DPR",
-      "title": "Design Practice Repository artifact templates",
-      "publisher": "socadk",
+      "source_id": "ARC42",
+      "title": "arc42 architecture documentation guidance",
+      "publisher": "Gernot Starke and Peter Hruschka",
       "retrieved_at": "2026-11-03",
       "ideas_used": [
-        "Scenario routing",
-        "Artifact purpose and examples"
+        "Right-sized architecture scope and anti-bloat discipline",
+        "Explicit separation of runtime flow, boundaries, and technical details"
       ],
       "limitations": [
-        "Tutorial is incomplete; no wholesale template adoption"
+        "Twelve mandatory chapters are too heavy for focused subsystem documents"
       ],
-      "url": "https://socadk.github.io/design-practice-repository/artifact-templates/",
+      "url": "https://arc42.org/overview/",
       "local_path": null,
       "additional_urls": [
-        "https://socadk.github.io/design-practice-repository/artifact-templates/SDPR-APIDescription.html"
+        "https://docs.arc42.org/section-6/"
       ],
-      "license_name": "CC-BY-4.0",
+      "license_name": "CC-BY-SA-4.0",
       "license_version": "4.0",
-      "license_url": "https://raw.githubusercontent.com/socadk/design-practice-repository/master/LICENSE"
-    },
-    {
-      "source_id": "GOOD-DOCS",
-      "title": "The Good Docs Project template catalog",
-      "publisher": "The Good Docs Project",
-      "retrieved_at": "2026-11-03",
-      "ideas_used": [
-        "Template guide example packaging",
-        "API reference guidance"
-      ],
-      "limitations": [
-        "Reader-documentation taxonomy is adapted, not adopted unchanged"
-      ],
-      "url": "https://www.thegooddocsproject.dev/template",
-      "local_path": null,
-      "additional_urls": [
-        "https://gitlab.com/tgdp/templates/-/raw/main/index.json",
-        "https://www.thegooddocsproject.dev/template/api-reference",
-        "https://gitlab.com/tgdp/chronologue"
-      ],
-      "license_name": "MIT No Attribution",
-      "license_version": "MIT-0",
-      "license_url": "https://gitlab.com/tgdp/templates/-/raw/main/LICENSE"
-    },
-    {
-      "source_id": "GITHUB-DOCS",
-      "title": "GitHub Docs content model and checks",
-      "publisher": "GitHub",
-      "retrieved_at": "2026-11-03",
-      "ideas_used": [
-        "Content types and linting boundaries",
-        "Diagram audience/readability review"
-      ],
-      "limitations": [
-        "Governance sample, not a SysML template source"
-      ],
-      "url": "https://docs.github.com/en/contributing/style-guide-and-content-model/about-the-content-model",
-      "local_path": null,
-      "additional_urls": [
-        "https://docs.github.com/en/contributing/writing-for-github-docs/templates",
-        "https://docs.github.com/en/contributing/collaborating-on-github-docs/using-the-content-linter",
-        "https://docs.github.com/en/contributing/writing-for-github-docs/creating-diagrams-for-github-docs"
-      ],
-      "license_name": "CC-BY-4.0",
-      "license_version": "4.0",
-      "license_url": "https://raw.githubusercontent.com/github/docs/main/LICENSE"
-    },
-    {
-      "source_id": "SPECD",
-      "title": "SpecD schema guidance",
-      "publisher": "specd-sdd",
-      "retrieved_at": "2026-11-03",
-      "ideas_used": [
-        "Data-shape and cross-artifact checks"
-      ],
-      "limitations": [
-        "Active-development project; no stability dependency"
-      ],
-      "url": "https://github.com/specd-sdd/SpecD/blob/main/docs/guide/schemas.md",
-      "local_path": null,
-      "additional_urls": [],
-      "license_name": "MIT",
-      "license_version": "MIT",
-      "license_url": "https://raw.githubusercontent.com/specd-sdd/SpecD/main/LICENSE"
+      "license_url": "https://arc42.org/license/"
     },
     {
       "source_id": "C4",
-      "title": "C4 diagram checklist",
+      "title": "C4 model diagram clarity checklist",
       "publisher": "Simon Brown",
       "retrieved_at": "2026-11-03",
       "ideas_used": [
-        "Context and composition diagram review"
+        "Single-question diagrams with clear labels and consistent visual direction",
+        "Hiding internal class clutter from high-level overviews"
       ],
       "limitations": [
-        "C4 notation is optional, not a replacement for SysML"
+        "C4 jargon must not leak into user-facing document headings"
       ],
       "url": "https://c4model.com/diagrams/checklist",
       "local_path": null,
@@ -104,61 +41,56 @@
       "license_url": null
     },
     {
-      "source_id": "OPENSPEC",
-      "title": "OpenSpec schemas and artifact workflow",
-      "publisher": "Fission-AI",
+      "source_id": "GOOD-DOCS",
+      "title": "The Good Docs Project template guide pattern",
+      "publisher": "The Good Docs Project",
       "retrieved_at": "2026-11-03",
       "ideas_used": [
-        "Manifest and dependency organization",
-        "Change-oriented routing"
+        "Pairing concise authoring guides with realistic examples",
+        "Reader-first structure over compliance boilerplate"
       ],
       "limitations": [
-        "Natural-language rules and file existence are not quality gates"
+        "General developer docs taxonomy is adapted for MBSE engineering specs"
       ],
-      "url": "https://github.com/Fission-AI/OpenSpec/blob/main/docs-lab/reference/schemas/schema-yaml.md",
+      "url": "https://www.thegooddocsproject.dev/template",
       "local_path": null,
-      "additional_urls": [
-        "https://github.com/Fission-AI/OpenSpec/blob/main/schemas/spec-driven/schema.yaml",
-        "https://github.com/Fission-AI/OpenSpec/blob/main/docs/customization.md"
-      ],
-      "license_name": "MIT",
-      "license_version": "MIT",
-      "license_url": "https://raw.githubusercontent.com/Fission-AI/OpenSpec/main/LICENSE"
+      "additional_urls": [],
+      "license_name": "MIT No Attribution",
+      "license_version": "MIT-0",
+      "license_url": "https://gitlab.com/tgdp/templates/-/raw/main/LICENSE"
     },
     {
-      "source_id": "ARC42",
-      "title": "arc42 architecture documentation guidance",
-      "publisher": "Gernot Starke and Peter Hruschka",
+      "source_id": "GITHUB-DOCS",
+      "title": "GitHub Docs content model and linting boundaries",
+      "publisher": "GitHub",
       "retrieved_at": "2026-11-03",
       "ideas_used": [
-        "Right-sized architecture content",
-        "Runtime and formal-versus-content review"
+        "YAML frontmatter for machine metadata",
+        "Separating deterministic lint checks from editorial/engineering review"
       ],
       "limitations": [
-        "One twelve-chapter document is not mandatory"
+        "Product documentation sample, not a SysML traceability standard"
       ],
-      "url": "https://arc42.org/overview/",
+      "url": "https://docs.github.com/en/contributing/style-guide-and-content-model/about-the-content-model",
       "local_path": null,
       "additional_urls": [
-        "https://faq.arc42.org/questions/B-4/",
-        "https://docs.arc42.org/section-6/",
-        "https://faq.arc42.org/questions/J-4/"
+        "https://docs.github.com/en/contributing/writing-for-github-docs/creating-diagrams-for-github-docs"
       ],
-      "license_name": "CC-BY-SA-4.0",
+      "license_name": "CC-BY-4.0",
       "license_version": "4.0",
-      "license_url": "https://arc42.org/license/"
+      "license_url": "https://raw.githubusercontent.com/github/docs/main/LICENSE"
     },
     {
       "source_id": "REQ42",
-      "title": "req42 requirements knowledge units",
+      "title": "req42 requirements engineering principles",
       "publisher": "req42",
       "retrieved_at": "2026-11-03",
       "ideas_used": [
-        "Requirements knowledge separation",
-        "Product and change concerns"
+        "Explicit Goals vs Non-Goals separation",
+        "Testable acceptance criteria decoupled from implementation"
       ],
       "limitations": [
-        "Does not supply the full cross-class catalog"
+        "Focused on requirements only"
       ],
       "url": "https://req42.de/en/req42-at-a-glance",
       "local_path": null,

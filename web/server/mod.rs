@@ -15,6 +15,7 @@
 
 mod api;
 mod http;
+mod sysml;
 
 mod embedded_assets {
     include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));

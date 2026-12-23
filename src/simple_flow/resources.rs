@@ -61,13 +61,14 @@ const RESOURCES: &[(&str, &[u8])] = &[
 ];
 
 pub(crate) fn is_builtin_command(uri: &str) -> bool {
-    RESOURCES
-        .iter()
-        .any(|(name, _)| *name == uri && name.starts_with("tools/checks/simple_"))
+    uri == crate::dev_flow::DEFAULT_CHECKER_URI
+        || RESOURCES
+            .iter()
+            .any(|(name, _)| *name == uri && name.starts_with("tools/checks/simple_"))
 }
 
 /// Read a normalized project file without following any symlink component.
-pub(crate) fn read_project_file(uri: &str) -> Result<Vec<u8>, String> {
+pub fn read_project_file(uri: &str) -> Result<Vec<u8>, String> {
     if !valid_relative_path(uri) {
         return Err(format!("invalid checker file: {uri}"));
     }
@@ -86,7 +87,7 @@ pub(crate) fn read_project_file(uri: &str) -> Result<Vec<u8>, String> {
     fs::read(&path).map_err(|e| format!("cannot read checker file {uri}: {e}"))
 }
 
-pub(crate) fn project_bundle(
+pub fn project_bundle(
     entry: &str,
     files: &[String],
     python: Option<&str>,
@@ -165,15 +166,28 @@ pub fn freeze_executors(
     plan: &mut RsFlowPlan,
     run_directory: &str,
 ) -> Result<Vec<RsArtifactDigest>, String> {
+    freeze_executors_under(plan, &format!("{run_directory}/executors"))
+}
+
+/// Freeze every executor under an explicit executor root directory (used by
+/// `init` and `checkpoint sync` so historical revisions never collide).
+pub fn freeze_executors_under(
+    plan: &mut RsFlowPlan,
+    executor_root: &str,
+) -> Result<Vec<RsArtifactDigest>, String> {
     let mut all = BTreeMap::new();
     for gate in &mut plan.checkpoints {
         let Some(checker) = gate.checker.as_mut() else {
             continue;
         };
-        let builtin = checker
-            .bundle
-            .as_ref()
-            .is_some_and(|b| b.source == "builtin-v1")
+        let is_dev_default = checker.command_uri == crate::dev_flow::DEFAULT_CHECKER_URI
+            && checker.bundle.is_none()
+            && checker.custom.is_none();
+        let builtin = is_dev_default
+            || checker
+                .bundle
+                .as_ref()
+                .is_some_and(|b| b.source == "builtin-v1")
             || checker.bundle.is_none()
                 && (checker.custom.is_none()
                     || checker
@@ -184,12 +198,21 @@ pub fn freeze_executors(
                         .library
                         .as_deref()
                         .is_some_and(|id| crate::checkpoint::BUILTIN_IDS.contains(&id)));
-        let prefix = if builtin {
-            format!("{run_directory}/executors/builtin-v1")
+        let prefix = if is_dev_default {
+            format!("{executor_root}/dev-flow-default-v1")
+        } else if builtin {
+            format!("{executor_root}/builtin-v1")
         } else {
-            format!("{run_directory}/executors/{}", gate.checkpoint_id)
+            format!("{executor_root}/{}", gate.checkpoint_id)
         };
-        let mut bundle = if builtin {
+        let mut bundle = if is_dev_default {
+            RsCheckerBundle {
+                source: "builtin-v1".into(),
+                entry_uri: checker.command_uri.clone(),
+                files: vec![],
+                python: None,
+            }
+        } else if builtin {
             if !is_builtin_command(&checker.command_uri) {
                 return Err("unknown built-in checker resource".into());
             }
@@ -207,7 +230,15 @@ pub fn freeze_executors(
                 .unwrap_or_else(|| project_bundle(&checker.command_uri, &[], None))?
         };
         let mut files = vec![];
-        if builtin {
+        if is_dev_default {
+            let destination = format!("{prefix}/{}", crate::dev_flow::DEFAULT_CHECKER_URI);
+            let bytes = crate::dev_flow::DEFAULT_CHECKER_SCRIPT.as_bytes();
+            write_copy(&destination, bytes)?;
+            files.push(RsArtifactDigest {
+                uri: destination,
+                sha256: sha256_bytes(bytes),
+            });
+        } else if builtin {
             for (uri, bytes) in RESOURCES {
                 let destination = format!("{prefix}/{uri}");
                 write_copy(&destination, bytes)?;
@@ -245,10 +276,83 @@ pub fn freeze_executors(
         }
         checker.bundle = Some(bundle);
     }
+    for gate in &mut plan.checkpoints {
+        let Some(sem_exec) = gate.semantic_executor.as_mut() else {
+            continue;
+        };
+        let prefix = format!("{executor_root}/semantic_{}", gate.checkpoint_id);
+        let mut bundle = sem_exec
+            .bundle
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(|| project_bundle(&sem_exec.command_uri, &[], None))?;
+        let mut files = vec![];
+        for material in &bundle.files {
+            let bytes = read_project_file(&material.uri)?;
+            if sha256_bytes(&bytes) != material.sha256 {
+                return Err(format!(
+                    "semantic executor source changed while freezing: {}",
+                    material.uri
+                ));
+            }
+            let destination = format!("{prefix}/{}", material.uri);
+            write_copy(&destination, &bytes)?;
+            files.push(RsArtifactDigest {
+                uri: destination,
+                sha256: material.sha256.clone(),
+            });
+        }
+        if let Some(python) = &bundle.python {
+            if !Path::new(python).is_file() {
+                return Err(format!("semantic executor interpreter is missing: {python}"));
+            }
+        }
+        bundle.entry_uri = format!("{prefix}/{}", bundle.entry_uri);
+        bundle.files = files;
+        for file in &bundle.files {
+            all.insert(file.uri.clone(), file.clone());
+        }
+        sem_exec.bundle = Some(bundle);
+    }
+    for action in &mut plan.actions {
+        let prefix = format!("{executor_root}/action_{}", action.action_id);
+        let mut bundle = action
+            .bundle
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(|| project_bundle(&action.command_uri, &[], None))?;
+        let mut files = vec![];
+        for material in &bundle.files {
+            let bytes = read_project_file(&material.uri)?;
+            if sha256_bytes(&bytes) != material.sha256 {
+                return Err(format!(
+                    "stage action source changed while freezing: {}",
+                    material.uri
+                ));
+            }
+            let destination = format!("{prefix}/{}", material.uri);
+            write_copy(&destination, &bytes)?;
+            files.push(RsArtifactDigest {
+                uri: destination,
+                sha256: material.sha256.clone(),
+            });
+        }
+        if let Some(python) = &bundle.python {
+            if !Path::new(python).is_file() {
+                return Err(format!("stage action interpreter is missing: {python}"));
+            }
+        }
+        bundle.entry_uri = format!("{prefix}/{}", bundle.entry_uri);
+        bundle.files = files;
+        for file in &bundle.files {
+            all.insert(file.uri.clone(), file.clone());
+        }
+        action.bundle = Some(bundle);
+    }
     Ok(all.into_values().collect())
 }
 
-pub(crate) fn verify_bundle(bundle: &RsCheckerBundle) -> Result<(), String> {
+pub fn verify_bundle(bundle: &RsCheckerBundle) -> Result<(), String> {
     if !bundle.valid() {
         return Err("invalid checker bundle".into());
     }
@@ -282,10 +386,21 @@ pub fn python_command(
     attempt: &str,
     commands: &BTreeMap<String, String>,
 ) -> Result<Command, String> {
+    python_command_for_bundle(&checker.command_uri, checker.bundle.as_ref(), attempt, commands)
+}
+
+/// Construct a bounded Python command for any frozen bundle (syntactic checker,
+/// semantic executor, or declarative stage action).
+pub fn python_command_for_bundle(
+    command_uri: &str,
+    bundle: Option<&RsCheckerBundle>,
+    attempt: &str,
+    commands: &BTreeMap<String, String>,
+) -> Result<Command, String> {
     let root = std::env::current_dir()
         .and_then(fs::canonicalize)
         .map_err(|e| e.to_string())?;
-    let (python, entry) = match &checker.bundle {
+    let (python, entry) = match bundle {
         Some(bundle) => {
             verify_bundle(bundle)?;
             (
@@ -293,7 +408,7 @@ pub fn python_command(
                 bundle.entry_uri.as_str(),
             )
         }
-        None => ("python3", checker.command_uri.as_str()),
+        None => ("python3", command_uri),
     };
     let python_path = if python.contains('/') {
         root.join(python)
@@ -322,22 +437,26 @@ pub fn python_command(
             "XDESIGN_CHECKER_COMMANDS_JSON",
             serde_json::to_string(commands).map_err(|e| e.to_string())?,
         );
-    if let Some(bundle) = &checker.bundle {
+    if let Some(bundle) = bundle {
         // The original tree is preserved below the bundle's root.
         let prefix = bundle
             .entry_uri
-            .strip_suffix(&checker.command_uri)
+            .strip_suffix(command_uri)
             .ok_or("entry does not preserve command path")?;
         command.env("XDESIGN_CHECKER_BUNDLE_ROOT", root.join(prefix));
         if bundle.source == "builtin-v1" {
             let compiler = format!("{prefix}tools/sysml_web/bin/sysml");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| e.to_string())?;
+            if Path::new(&compiler).is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| e.to_string())?;
+                }
+                command.env("XDESIGN_SYSML_COMPILER", root.join(compiler));
+            } else {
+                command.env_remove("XDESIGN_SYSML_COMPILER");
             }
-            command.env("XDESIGN_SYSML_COMPILER", root.join(compiler));
         } else {
             command.env_remove("XDESIGN_SYSML_COMPILER");
         }

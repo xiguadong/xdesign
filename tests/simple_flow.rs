@@ -754,6 +754,9 @@ fn designed_plan_rejects_new_cli_bindings_but_reads_legacy_plans() {
     let mut plan = designed_simple_flow_plan();
     let config = RsCheckBindingConfig {
         schema_version: 1,
+        stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
         checks: vec![binding(
             "simpleRequirementsAccepted",
             RsCheckBindingMode::Cli,
@@ -846,6 +849,9 @@ fn designed_plan_rejects_new_cli_bindings_but_reads_legacy_plans() {
     let mut plan = designed_simple_flow_plan();
     let config = RsCheckBindingConfig {
         schema_version: 1,
+        stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
         checks: vec![binding(
             "simpleRequirementsAccepted",
             RsCheckBindingMode::Command,
@@ -889,6 +895,9 @@ fn designed_plan_rejects_new_cli_bindings_but_reads_legacy_plans() {
     ] {
         let config = RsCheckBindingConfig {
             schema_version: 1,
+            stage_checks: vec![],
+            actions: vec![],
+            prompts: vec![],
             checks: vec![bad.clone()],
         };
         let error = apply_check_bindings(&mut plan, &config).unwrap_err();
@@ -899,6 +908,9 @@ fn designed_plan_rejects_new_cli_bindings_but_reads_legacy_plans() {
     }
     let config = RsCheckBindingConfig {
         schema_version: 1,
+        stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
         checks: vec![binding(
             "simpleRequirementsAccepted",
             RsCheckBindingMode::Command,
@@ -912,6 +924,9 @@ fn designed_plan_rejects_new_cli_bindings_but_reads_legacy_plans() {
         .contains("command mode requires"));
     let duplicate = RsCheckBindingConfig {
         schema_version: 1,
+        stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
         checks: vec![
             binding(
                 "simpleRequirementsAccepted",
@@ -934,6 +949,9 @@ fn designed_plan_rejects_new_cli_bindings_but_reads_legacy_plans() {
         .contains("duplicate check binding"));
     let wrong_schema = RsCheckBindingConfig {
         schema_version: 2,
+        stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
         checks: vec![],
     };
     assert!(apply_check_bindings(&mut plan, &wrong_schema).is_err());
@@ -1055,6 +1073,9 @@ fn designed_plan_accepts_syntactic_and_semantic_library_bindings() {
     ]);
     let config = RsCheckBindingConfig {
         schema_version: 1,
+        stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
         checks: vec![
             library_binding("simpleRequirementsAccepted", "energy-budget-positive"),
             library_binding("verificationAccepted", "verification-evidence-complete"),
@@ -1203,6 +1224,9 @@ fn library_binding_resolution_rejects_kind_missing_and_unknown_ids() {
     let mut plan = designed_simple_flow_plan();
     let config = |checkpoint_id: &str, library_id: &str| RsCheckBindingConfig {
         schema_version: 1,
+        stage_checks: vec![],
+        actions: vec![],
+        prompts: vec![],
         checks: vec![library_binding(checkpoint_id, library_id)],
     };
     let error = apply_check_bindings_with_library(
@@ -1293,6 +1317,9 @@ fn semantic_library_gate_is_judged_with_its_frozen_criteria_and_restores() {
         entries,
         RsCheckBindingConfig {
             schema_version: 1,
+            stage_checks: vec![],
+            actions: vec![],
+            prompts: vec![],
             checks: vec![library_binding(
                 "verificationAccepted",
                 "verification-evidence-complete",

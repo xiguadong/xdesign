@@ -29,6 +29,11 @@ revisions, materials, and receipts. Independent SysML traces under `mbse/wishes/
 the authority for legacy and bootstrap runs. `XDesignArchitecture::XDesign` owns the
 composition and its `ProjectStore`; `XDesignComposition::xdesign` instantiates it.
 
+Three foundational engineering principles guide this architecture: **Divide and Conquer**,
+**Observability Enables Control**, and **Experience + Discipline (Semantic Rules and
+Syntactic Rules)**; their definitions and architectural realizations live in
+[guiding principles and architecture drivers](system-context.md#b10).
+
 <a id="a02"></a>
 
 ## Engineering models and operational traces

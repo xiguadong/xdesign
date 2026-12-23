@@ -8,8 +8,9 @@ use super::{
     strict_json, to_i64, valid_digest, valid_id, valid_revision, valid_token, valid_uri,
     RsCheckoutReport, RsDoctorFinding, RsDoctorFindingKind, RsDoctorReport, RsItemRevision,
     RsItemSummary, RsMaterial, RsOperationOutcome, RsOperationReceipt, RsSaveRequest, RsStore,
-    RsStoreError, RsWishProjection, RsWishStatus, MAX_JSON_BYTES, MAX_JSON_DEPTH,
-    MAX_MATERIAL_BYTES, MAX_MATERIAL_URI_BYTES, RESPONSE_BYTES_MARGIN, RESPONSE_DEPTH_MARGIN,
+    RsStoreError, RsStoreLoadReport, RsWishProjection, RsWishStatus, MAX_JSON_BYTES,
+    MAX_JSON_DEPTH, MAX_MATERIAL_BYTES, MAX_MATERIAL_URI_BYTES, RESPONSE_BYTES_MARGIN,
+    RESPONSE_DEPTH_MARGIN,
 };
 use crate::core::{RsCheckKind, RsConformanceKind, RsCustomChecker, RsFlowStatus, RsStageVisit};
 use rusqlite::{Connection, OptionalExtension};
@@ -290,7 +291,10 @@ fn validate_request(request: &RsSaveRequest) -> Result<(), RsStoreError> {
                 "wish metadata requires string flow_id, registry_uri and run_uri".into(),
             ));
         };
-        if !matches!(flow_id, "simple-flow" | "wish-verify") {
+        if !matches!(
+            flow_id,
+            "simple-flow" | "wish-verify" | "dev-flow" | "dev-flow-v2"
+        ) {
             return Err(RsStoreError::InvalidInput(format!(
                 "unsupported wish flow_id: {flow_id}"
             )));
@@ -1362,6 +1366,12 @@ struct PlanDocument {
     initial_stage_id: String,
     stages: Vec<PlanStage>,
     checkpoints: Vec<PlanCheckpoint>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    actions: Vec<crate::core::RsStageActionSpec>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    prompts: Vec<crate::core::RsPromptTemplateRef>,
 }
 
 #[allow(dead_code)]
@@ -1372,6 +1382,9 @@ struct PlanStage {
     next_stage_ids: Vec<String>,
     exit_checkpoint_ids: Vec<String>,
     completes_flow: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    on_reject_stage_id: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -1390,6 +1403,12 @@ struct PlanCheckpoint {
     #[serde(default)]
     #[allow(dead_code)]
     library: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    review_policy: Option<crate::core::RsReviewPolicy>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    semantic_executor: Option<crate::core::RsSemanticExecutorSpec>,
 }
 
 #[allow(dead_code)]
@@ -1484,7 +1503,10 @@ fn wish_projection(
         .get("run_uri")
         .and_then(Value::as_str)
         .ok_or_else(|| RsStoreError::Integrity("wish metadata has no run_uri".into()))?;
-    if !matches!(flow_id, "simple-flow" | "wish-verify")
+    if !matches!(
+        flow_id,
+        "simple-flow" | "wish-verify" | "dev-flow" | "dev-flow-v2"
+    )
         || !valid_uri(registry_uri)
         || !valid_uri(run_uri)
     {
@@ -1497,6 +1519,8 @@ fn wish_projection(
     let expected_plan_id = match flow_id {
         "simple-flow" => "designedSimpleFlow",
         "wish-verify" => "designedWishVerifyFlow",
+        "dev-flow" => "designedDevFlow",
+        "dev-flow-v2" => "designedDevFlowV2",
         _ => return Err(RsStoreError::Integrity("unsupported wish flow".into())),
     };
     let run_uuid = uuid::Uuid::parse_str(&registry.run_id)
@@ -1586,7 +1610,10 @@ fn wish_projection(
     }
     for visit in &run.visits {
         if let Some(directory) = &run.artifact_snapshot_directory {
-            if visit.status() == crate::core::RsStageStatus::Completed {
+            if matches!(
+                visit.status(),
+                crate::core::RsStageStatus::Completed | crate::core::RsStageStatus::Rejected
+            ) {
                 if visit.artifact_snapshots().len() != visit.artifact_digests().len() {
                     return Err(RsStoreError::Integrity(
                         "completed stage has an incomplete artifact snapshot map".into(),
@@ -1700,6 +1727,8 @@ fn validate_retained_revision(
     let validated = match registry.flow_id.as_str() {
         "simple-flow" => crate::simple_flow::validate_designed_plan(&plan),
         "wish-verify" => crate::wish_verify::validate_wish_verify_plan(&plan),
+        "dev-flow" => crate::dev_flow::validate_dev_flow_plan(&plan),
+        "dev-flow-v2" => crate::dev_flow::validate_dev_flow_v2_plan(&plan),
         _ => return Err(RsStoreError::Integrity("unsupported retained flow".into())),
     };
     validated.map_err(|e| RsStoreError::Integrity(format!("retained flow: {e:?}")))?;
@@ -2646,7 +2675,7 @@ pub(crate) fn inspect_root(
             );
         } else {
             match db::read_identity(conn) {
-                Ok((store_id, identity)) => {
+                Ok((store_id, _identity)) => {
                     if format
                         .as_ref()
                         .is_some_and(|format| format.store_id != store_id)
@@ -2658,27 +2687,6 @@ pub(crate) fn inspect_root(
                             "store_identity",
                             "SQLite and format/opened store IDs differ",
                         );
-                    }
-                    if identity.root_device != live_root_device
-                        || identity.root_inode != live_root_inode
-                    {
-                        push_finding(
-                            &mut findings,
-                            RsDoctorFindingKind::IdentityMismatch,
-                            "store_identity",
-                            "recorded root device/inode differs from the live root",
-                        );
-                    }
-                    if let Some(metadata) = &database_metadata {
-                        let (device, inode) = blobs::identity(metadata);
-                        if identity.database_device != device || identity.database_inode != inode {
-                            push_finding(
-                                &mut findings,
-                                RsDoctorFindingKind::IdentityMismatch,
-                                "store_identity",
-                                "recorded database device/inode differs from the live database",
-                            );
-                        }
                     }
                 }
                 Err(error) => push_finding(
@@ -2739,6 +2747,503 @@ pub(crate) fn doctor_root(root: &Path, verify_bytes: bool) -> Result<RsDoctorRep
         Err(error) => return Err(error),
     };
     inspect_root(&root, verify_bytes, None)
+}
+
+fn read_source_format_store_id(source_root: &Path) -> Result<String, RsStoreError> {
+    let path = source_root.join("format.json");
+    let raw = fs::read(&path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            RsStoreError::UnsupportedFormat("source store format.json is missing".into())
+        }
+        _ => io_error(error),
+    })?;
+    let value = strict_json(&raw).map_err(|error| {
+        RsStoreError::UnsupportedFormat(format!("invalid source format.json: {error}"))
+    })?;
+    let obj = value.as_object().ok_or_else(|| {
+        RsStoreError::UnsupportedFormat("source format.json must be a JSON object".into())
+    })?;
+    if obj.get("format").and_then(Value::as_str) != Some("xdesign.store")
+        || obj.get("schema_version").and_then(Value::as_u64) != Some(super::SCHEMA_VERSION as u64)
+    {
+        return Err(RsStoreError::UnsupportedFormat(
+            "unsupported source store format or schema version".into(),
+        ));
+    }
+    let store_id = obj
+        .get("store_id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_id(id))
+        .ok_or_else(|| {
+            RsStoreError::UnsupportedFormat("source format.json has an invalid store_id".into())
+        })?;
+    Ok(store_id.to_owned())
+}
+
+fn copy_verified_blob(
+    source_root: &Path,
+    dest_root: &Path,
+    digest: &str,
+    expected_length: u64,
+) -> Result<(), RsStoreError> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let src_path = blob_path(source_root, digest)?;
+    let mut src_file = fs::File::open(&src_path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => RsStoreError::Integrity(format!(
+            "source store is missing referenced blob {digest}"
+        )),
+        _ => io_error(error),
+    })?;
+    let dst_path = blob_path(dest_root, digest)?;
+    let dst_parent = dst_path
+        .parent()
+        .ok_or_else(|| RsStoreError::InvalidInput("invalid blob destination path".into()))?;
+    blobs::create_store_dir(dst_parent)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o400);
+    let mut dst_file = options.open(&dst_path).map_err(io_error)?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = src_file.read(&mut buf).map_err(io_error)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        dst_file.write_all(&buf[..n]).map_err(io_error)?;
+        total = total.saturating_add(n as u64);
+        if total > MAX_MATERIAL_BYTES {
+            return Err(RsStoreError::Integrity(format!(
+                "source blob {digest} exceeds maximum material size"
+            )));
+        }
+    }
+    let actual_digest = format!("{:x}", hasher.finalize());
+    if total != expected_length || actual_digest != digest {
+        return Err(RsStoreError::Integrity(format!(
+            "source blob {digest} failed length or SHA-256 verification (expected {expected_length} bytes, got {total})"
+        )));
+    }
+    drop(dst_file);
+    #[cfg(unix)]
+    fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o400)).map_err(io_error)?;
+    Ok(())
+}
+
+/// Load another `.xdesign` store directory (including read-only snapshots or
+/// unpacked archives) into a fresh destination store root. When `strip_auth`
+/// is true (the default), `auth-registry` and `auth-audit` items and their
+/// operations are excluded so the resulting store is pure `local_unsigned`.
+pub(crate) fn load_from(
+    dest_root: &Path,
+    source_root: &Path,
+    strip_auth: bool,
+) -> Result<RsStoreLoadReport, RsStoreError> {
+    let source = canonical_existing(source_root)?;
+    let src_meta = fs::symlink_metadata(&source).map_err(io_error)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return Err(RsStoreError::UnsupportedFormat(
+            "source store root must be a regular directory".into(),
+        ));
+    }
+    let source_store_id = read_source_format_store_id(&source)?;
+    let src_db_path = source.join("store.db");
+    if !src_db_path.is_file() {
+        return Err(RsStoreError::UnsupportedFormat(
+            "source store database store.db is missing".into(),
+        ));
+    }
+    let src_conn = match db::read_only_connection(&src_db_path) {
+        Ok(conn) => conn,
+        Err(first_err) => {
+            let wal_nonempty = fs::metadata(source.join("store.db-wal"))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+            if wal_nonempty {
+                return Err(first_err);
+            }
+            let escaped = src_db_path.to_string_lossy().replace('?', "%3F").replace('#', "%23");
+            let uri = format!("file:{escaped}?mode=ro&immutable=1");
+            let conn = Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|_| first_err)?;
+            conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")
+                .map_err(database_error)?;
+            conn
+        }
+    };
+    let app_id: i64 = src_conn
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(|_| RsStoreError::UnsupportedFormat("cannot read source application_id".into()))?;
+    let user_ver: i64 = src_conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| RsStoreError::UnsupportedFormat("cannot read source user_version".into()))?;
+    if app_id != super::APPLICATION_ID || user_ver != 1 {
+        return Err(RsStoreError::UnsupportedFormat(format!(
+            "unsupported source SQLite identity: application_id={app_id}, user_version={user_ver}"
+        )));
+    }
+    db::require_tables(&src_conn)?;
+    let (db_store_id, _) = db::read_identity(&src_conn)?;
+    if db_store_id != source_store_id {
+        return Err(RsStoreError::Integrity(
+            "source format.json and SQLite store_id differ".into(),
+        ));
+    }
+
+    let dest_existed = dest_root.exists();
+    if !dest_existed {
+        canonical_for_creation(dest_root)?;
+    }
+    let dest = super::access::absolute_root(dest_root)?;
+    if dest == source || dest.starts_with(&source) || source.starts_with(&dest) {
+        return Err(RsStoreError::InvalidInput(
+            "destination store root must not overlap with source store root".into(),
+        ));
+    }
+    if dest.exists() {
+        let meta = fs::symlink_metadata(&dest).map_err(io_error)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(RsStoreError::UnsupportedFormat(
+                "destination store root is not a regular directory".into(),
+            ));
+        }
+        let non_empty = fs::read_dir(&dest)
+            .map_err(io_error)?
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_str() != Some(".DS_Store"));
+        if non_empty {
+            return Err(RsStoreError::InvalidInput(format!(
+                "destination store root is not empty: {} (remove or choose an empty target directory)",
+                dest.display()
+            )));
+        }
+    }
+
+    // Read complete snapshot from source database.
+    let src_tx = Transaction::begin(&src_conn, false)?;
+    let is_auth_item = |item_id: &str| {
+        item_id == crate::auth::REGISTRY_ITEM_ID || item_id == crate::auth::AUDIT_ITEM_ID
+    };
+
+    let mut items: Vec<(String, String, i64)> = Vec::new();
+    let mut skipped_auth_items: u64 = 0;
+    {
+        let mut stmt = src_tx
+            .conn
+            .prepare("SELECT item_id, kind, head_revision FROM items ORDER BY item_id")
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(database_error)?;
+        for row in rows {
+            let row = row.map_err(database_error)?;
+            if strip_auth && is_auth_item(&row.0) {
+                skipped_auth_items += 1;
+                continue;
+            }
+            items.push(row);
+        }
+    }
+
+    let mut revisions: Vec<(String, i64, String, String)> = Vec::new();
+    let mut skipped_auth_revisions: u64 = 0;
+    {
+        let mut stmt = src_tx
+            .conn
+            .prepare(
+                "SELECT item_id, revision, metadata_json, operation_id
+                 FROM revisions ORDER BY item_id, revision ASC",
+            )
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(database_error)?;
+        for row in rows {
+            let row = row.map_err(database_error)?;
+            if strip_auth && is_auth_item(&row.0) {
+                skipped_auth_revisions += 1;
+                continue;
+            }
+            revisions.push(row);
+        }
+    }
+
+    let mut materials: Vec<(String, i64, String, String, String, i64)> = Vec::new();
+    let mut referenced_blobs: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = src_tx
+            .conn
+            .prepare(
+                "SELECT item_id, revision, uri, role, sha256, byte_length
+                 FROM materials ORDER BY item_id, revision, uri",
+            )
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(database_error)?;
+        for row in rows {
+            let row = row.map_err(database_error)?;
+            if strip_auth && is_auth_item(&row.0) {
+                continue;
+            }
+            referenced_blobs.insert(row.4.clone());
+            materials.push(row);
+        }
+    }
+
+    let mut operations: Vec<(String, Vec<u8>, String, String, String, i64, Option<i64>, String)> =
+        Vec::new();
+    let mut kept_op_ids: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = src_tx
+            .conn
+            .prepare(
+                "SELECT operation_id, request_bytes, request_sha256, outcome,
+                        item_id, expected_revision, revision, result_json
+                 FROM operations ORDER BY operation_id",
+            )
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })
+            .map_err(database_error)?;
+        for row in rows {
+            let row = row.map_err(database_error)?;
+            if strip_auth && is_auth_item(&row.4) {
+                continue;
+            }
+            kept_op_ids.insert(row.0.clone());
+            operations.push(row);
+        }
+    }
+
+    let mut pending_blobs: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = src_tx
+            .conn
+            .prepare("SELECT operation_id, sha256 FROM pending_blobs ORDER BY operation_id, sha256")
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(database_error)?;
+        for row in rows {
+            let row = row.map_err(database_error)?;
+            if strip_auth && !kept_op_ids.contains(&row.0) {
+                continue;
+            }
+            referenced_blobs.insert(row.1.clone());
+            pending_blobs.push(row);
+        }
+    }
+
+    let mut blobs_rows: Vec<(String, i64)> = Vec::new();
+    {
+        let mut stmt = src_tx
+            .conn
+            .prepare("SELECT sha256, byte_length FROM blobs ORDER BY sha256")
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(database_error)?;
+        for row in rows {
+            let row = row.map_err(database_error)?;
+            if strip_auth && !referenced_blobs.contains(&row.0) {
+                continue;
+            }
+            blobs_rows.push(row);
+        }
+    }
+    src_tx.commit()?;
+    drop(src_conn);
+
+    // Initialize the fresh destination store and populate it atomically.
+    let lease = super::access::acquire(&dest, None)?;
+    super::access::validate(&dest, true)?;
+    let preserved_id = if strip_auth {
+        None
+    } else {
+        Some(source_store_id.as_str())
+    };
+    let dest_store = db::init_with_store_id(&dest, preserved_id)?;
+    let populate_result = (|| -> Result<RsStoreLoadReport, RsStoreError> {
+        let mut blob_buckets: BTreeSet<PathBuf> = BTreeSet::new();
+        for (digest, byte_length) in &blobs_rows {
+            let len = from_i64(*byte_length, "blob length")?;
+            copy_verified_blob(&source, &dest_store.root, digest, len)?;
+            if let Ok(path) = blob_path(&dest_store.root, digest) {
+                if let Some(parent) = path.parent() {
+                    blob_buckets.insert(parent.to_path_buf());
+                }
+            }
+        }
+        for bucket in &blob_buckets {
+            blobs::fsync_dir(bucket)?;
+        }
+        blobs::fsync_dir(&dest_store.root.join("blobs/sha256"))?;
+
+        let tx = Transaction::begin(&dest_store.conn, true)?;
+        {
+            let mut stmt = tx
+                .conn
+                .prepare(
+                    "INSERT INTO operations
+                     (operation_id, request_bytes, request_sha256, outcome,
+                      item_id, expected_revision, revision, result_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(database_error)?;
+            for (op_id, req_bytes, req_sha, outcome, item_id, exp_rev, rev, res_json) in
+                &operations
+            {
+                stmt.execute(rusqlite::params![
+                    op_id, req_bytes, req_sha, outcome, item_id, exp_rev, rev, res_json
+                ])
+                .map_err(database_error)?;
+            }
+        }
+        {
+            let mut stmt = tx
+                .conn
+                .prepare("INSERT INTO blobs (sha256, byte_length) VALUES (?1, ?2)")
+                .map_err(database_error)?;
+            for (digest, byte_length) in &blobs_rows {
+                stmt.execute(rusqlite::params![digest, byte_length])
+                    .map_err(database_error)?;
+            }
+        }
+        {
+            let mut stmt = tx
+                .conn
+                .prepare("INSERT INTO items (item_id, kind, head_revision) VALUES (?1, ?2, 0)")
+                .map_err(database_error)?;
+            for (item_id, kind, _head_rev) in &items {
+                stmt.execute(rusqlite::params![item_id, kind])
+                    .map_err(database_error)?;
+            }
+        }
+        {
+            let mut rev_stmt = tx
+                .conn
+                .prepare(
+                    "INSERT INTO revisions (item_id, revision, metadata_json, operation_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(database_error)?;
+            let mut head_stmt = tx
+                .conn
+                .prepare("UPDATE items SET head_revision = ?1 WHERE item_id = ?2")
+                .map_err(database_error)?;
+            for (item_id, rev, metadata_json, op_id) in &revisions {
+                rev_stmt
+                    .execute(rusqlite::params![item_id, rev, metadata_json, op_id])
+                    .map_err(database_error)?;
+                head_stmt
+                    .execute(rusqlite::params![rev, item_id])
+                    .map_err(database_error)?;
+            }
+        }
+        {
+            let mut stmt = tx
+                .conn
+                .prepare(
+                    "INSERT INTO materials (item_id, revision, uri, role, sha256, byte_length)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(database_error)?;
+            for (item_id, rev, uri, role, digest, byte_length) in &materials {
+                stmt.execute(rusqlite::params![
+                    item_id,
+                    rev,
+                    uri,
+                    role,
+                    digest,
+                    byte_length
+                ])
+                .map_err(database_error)?;
+            }
+        }
+        {
+            let mut stmt = tx
+                .conn
+                .prepare("INSERT INTO pending_blobs (operation_id, sha256) VALUES (?1, ?2)")
+                .map_err(database_error)?;
+            for (op_id, digest) in &pending_blobs {
+                stmt.execute(rusqlite::params![op_id, digest])
+                    .map_err(database_error)?;
+            }
+        }
+        tx.commit()?;
+
+        let info = db::info(&dest_store)?;
+        Ok(RsStoreLoadReport {
+            source_root: source,
+            destination_root: dest_store.root.clone(),
+            source_store_id,
+            destination_store_id: info.store_id,
+            auth_stripped: strip_auth,
+            item_count: info.item_count,
+            revision_count: info.revision_count,
+            blob_count: info.blob_count,
+            operation_count: operations.len() as u64,
+            pending_operation_count: info.pending_operation_count,
+            skipped_auth_items,
+            skipped_auth_revisions,
+        })
+    })();
+
+    lease.verify()?;
+    if populate_result.is_err() && !dest_existed {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    populate_result
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 use super::store::{self, Backend, Registry, Stored, StoredMaterial};
 use super::work::{self, WorkDefinition};
 use super::StageError;
-use super::{judge, parse_result, read_result_bytes, response, restore, unjudged, validate_result};
+use super::{
+    build_judge, parse_result, read_result_bytes, response, restore, unjudged, validate_result,
+};
 use super::{RetainedCheck, StageResult};
 use serde_json::{json, Map, Value};
 use std::{
@@ -236,10 +238,13 @@ pub fn load(id: &str, mode: LoadMode, store: &RsStore) -> Result<Stored, StageEr
     let registry: Registry = serde_json::from_slice(&registry_bytes)
         .map_err(|error| format!("invalid stored registration: {error}"))?;
     let dir = store::directory(id);
+    let expected_working_wish = registry.wish_model_uri == format!("cache/wishes/{id}.sysml")
+        || registry.wish_model_uri == format!("cache/wishes/{id}.json")
+        || registry.wish_model_uri == format!("cache/wishes/{id}.md");
     if registry.schema_version != 1
         || registry.wish_id != id
         || registry.flow_id != flow_id
-        || registry.wish_model_uri != format!("cache/wishes/{id}.sysml")
+        || !expected_working_wish
         || registry.plan_uri != format!("{dir}/plan.json")
         || registry.work_uri != format!("{dir}/work.json")
         || registry.run_record_uri != format!("{dir}/run.json")
@@ -319,18 +324,26 @@ pub fn load(id: &str, mode: LoadMode, store: &RsStore) -> Result<Stored, StageEr
         }
     }
 
-    for checker in plan.checkpoints.iter().filter_map(|g| g.checker.as_ref()) {
-        if let Some(bundle) = &checker.bundle {
-            for file in &bundle.files {
-                let stored_file = material(&head, &file.uri)?;
-                if !file.uri.starts_with(&format!("{dir}/executors/"))
-                    || stored_file.role != "checker-executor"
-                    || stored_file.sha256 != file.sha256
-                {
-                    return Err(
-                        "frozen executor identity differs from its retained material".into(),
-                    );
-                }
+    for bundle in plan
+        .checkpoints
+        .iter()
+        .filter_map(|g| g.checker.as_ref().and_then(|c| c.bundle.as_ref()))
+        .chain(
+            plan.checkpoints
+                .iter()
+                .filter_map(|g| g.semantic_executor.as_ref().and_then(|s| s.bundle.as_ref())),
+        )
+        .chain(plan.actions.iter().filter_map(|a| a.bundle.as_ref()))
+    {
+        for file in &bundle.files {
+            let stored_file = material(&head, &file.uri)?;
+            if !file.uri.starts_with(&format!("{dir}/executors/"))
+                || stored_file.role != "checker-executor"
+                || stored_file.sha256 != file.sha256
+            {
+                return Err(
+                    "frozen executor identity differs from its retained material".into(),
+                );
             }
         }
     }
@@ -776,6 +789,7 @@ fn finish_save(receipt: &RsOperationReceipt, command: &str) -> Result<(Value, i3
     }
 }
 
+
 pub fn init(
     id: &str,
     flow: &str,
@@ -793,11 +807,25 @@ pub fn init(
         let bytes = store::read_file(checks_uri)?;
         let config: RsCheckBindingConfig = serde_json::from_slice(&bytes)
             .map_err(|error| format!("invalid check binding JSON: {error}"))?;
-        if config
+        let needs_library = config
             .checks
             .iter()
             .any(|binding| binding.mode == RsCheckBindingMode::Library)
-        {
+            || !config.stage_checks.is_empty();
+        if flow == "dev-flow" || flow == "dev-flow-v2" {
+            if needs_library {
+                let root = project_root()?;
+                let library = RsCheckpointLibrary::load(&root)
+                    .map_err(|error| format!("invalid checkpoint library: {error}"))?;
+                library_inputs =
+                    xdesign::dev_flow::apply_dev_flow_check_bindings(&mut plan, &config, Some(&library))
+                        .map_err(|error| format!("invalid check bindings: {error}"))?;
+            } else {
+                library_inputs =
+                    xdesign::dev_flow::apply_dev_flow_check_bindings(&mut plan, &config, None)
+                        .map_err(|error| format!("invalid check bindings: {error}"))?;
+            }
+        } else if needs_library {
             let root = project_root()?;
             let library = RsCheckpointLibrary::load(&root)
                 .map_err(|error| format!("invalid checkpoint library: {error}"))?;
@@ -808,12 +836,30 @@ pub fn init(
                 .map_err(|error| format!("invalid check bindings: {error}"))?;
         }
     }
-    let source = wish
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("mbse/wishes/{id}.sysml"));
+    let source = match wish {
+        Some(path) => path.to_owned(),
+        None => {
+            let json_goal = format!("checkpoints/goals/{id}.json");
+            let md_wish = format!("docs/project/wishes/{id}.md");
+            if Path::new(&json_goal).is_file() {
+                json_goal
+            } else if Path::new(&md_wish).is_file() {
+                md_wish
+            } else {
+                format!("mbse/wishes/{id}.sysml")
+            }
+        }
+    };
     store::artifact_path(&source)?;
     let imported = store::read_file(&source)?;
-    let working = format!("cache/wishes/{id}.sysml");
+    let working_ext = if source.ends_with(".json") {
+        "json"
+    } else if source.ends_with(".md") {
+        "md"
+    } else {
+        "sysml"
+    };
+    let working = format!("cache/wishes/{id}.{working_ext}");
     store::artifact_path(&working)?;
     if let Ok(existing) = fs::read(&working) {
         if existing != imported {
@@ -1065,16 +1111,20 @@ fn add_run_materials(
     )?;
     manifest.put_file(&stored.registry.wish_model_uri, "wish-source")?;
 
-    for checker in stored
+    for bundle in stored
         .plan
         .checkpoints
         .iter()
-        .filter_map(|gate| gate.checker.as_ref())
+        .filter_map(|gate| gate.checker.as_ref().and_then(|c| c.bundle.as_ref()))
+        .chain(stored.plan.checkpoints.iter().filter_map(|gate| {
+            gate.semantic_executor
+                .as_ref()
+                .and_then(|s| s.bundle.as_ref())
+        }))
+        .chain(stored.plan.actions.iter().filter_map(|a| a.bundle.as_ref()))
     {
-        if let Some(bundle) = &checker.bundle {
-            for file in &bundle.files {
-                manifest.put_expected(&file.uri, "checker-executor", &file.sha256)?;
-            }
+        for file in &bundle.files {
+            manifest.put_expected(&file.uri, "checker-executor", &file.sha256)?;
         }
     }
 
@@ -1095,6 +1145,8 @@ fn add_run_materials(
                 if uri.starts_with(&report_prefix)
                     && uri.ends_with(".json")
                     && !uri.ends_with(".record.json")
+                    && !uri.ends_with(".semantic.req.json")
+                    && !uri.ends_with(".semantic.resp.json")
                 {
                     reports.insert(uri.clone(), visit);
                 }
@@ -1138,6 +1190,28 @@ fn add_run_materials(
                 manifest.retain_report_input(&format!("{directory}/{digest}"), digest, uri)?;
             } else if uri.starts_with(&report_prefix) && uri.ends_with(".record.json") {
                 manifest.put_expected(uri, "checker-record", digest)?;
+            } else if *uri == stored.registry.plan_uri
+                && manifest
+                    .entries
+                    .get(uri)
+                    .is_some_and(|entry| entry.sha256 != digest)
+            {
+                let retained_uri = match run.artifact_snapshot_directory() {
+                    Some(directory) => format!("{directory}/{digest}"),
+                    None => format!(
+                        "{}/artifact-snapshots/{digest}",
+                        store::directory(&stored.registry.wish_id)
+                    ),
+                };
+                manifest
+                    .entries
+                    .entry(retained_uri.clone())
+                    .or_insert(RsSaveMaterial {
+                        uri: retained_uri,
+                        role: "frozen-plan-history".into(),
+                        sha256: digest.to_owned(),
+                        source: None,
+                    });
             } else {
                 manifest.put_expected(uri, "checker-input", digest)?;
             }
@@ -1253,6 +1327,35 @@ pub fn check(
     id: &str,
     result_uri: Option<&str>,
     operation_id: &str,
+    syntactic_only: bool,
+    store: &RsStore,
+) -> Result<(Value, i32), StageError> {
+    check_with_result(id, result_uri, None, operation_id, syntactic_only, store)
+}
+
+pub fn check_with_inline_result(
+    id: &str,
+    inline_result: StageResult,
+    inline_bytes: Vec<u8>,
+    operation_id: &str,
+    store: &RsStore,
+) -> Result<(Value, i32), StageError> {
+    check_with_result(
+        id,
+        None,
+        Some((inline_result, inline_bytes)),
+        operation_id,
+        true,
+        store,
+    )
+}
+
+fn check_with_result(
+    id: &str,
+    result_uri: Option<&str>,
+    inline: Option<(StageResult, Vec<u8>)>,
+    operation_id: &str,
+    syntactic_only: bool,
     store: &RsStore,
 ) -> Result<(Value, i32), StageError> {
     if existing_outcome(store, operation_id)?.is_none() {
@@ -1267,7 +1370,10 @@ pub fn check(
     let outcome = (|| -> Result<(Value, i32), StageError> {
         let _lock = Lock::acquire(id)?;
         if let Some(receipt) = existing_outcome(&store, operation_id)? {
-            let result_bytes = read_result_bytes(result_uri)?;
+            let result_bytes = match &inline {
+                Some((_, bytes)) => bytes.clone(),
+                None => read_result_bytes(result_uri)?,
+            };
             return recover(&store, id, operation_id, &result_bytes, receipt);
         }
         // No receipt exists for this operation, so nothing it staged has
@@ -1279,7 +1385,7 @@ pub fn check(
             store::directory(id)
         ))?;
         let stored = store::load_for_writer(id, Some(store))?;
-        let loaded = restore(&stored, unjudged(), false)?;
+        let loaded = restore(&stored, Box::new(unjudged()), false)?;
         if loaded.status() == RsFlowStatus::Completed {
             let mut reply = response(&stored, &loaded)?;
             reply["assessed"] = Value::Null;
@@ -1287,9 +1393,23 @@ pub fn check(
             reply["operation_id"] = json!(operation_id);
             return Ok((reply, 0));
         }
-        let result_bytes = read_result_bytes(result_uri)?;
-        let result = parse_result(result_uri, &result_bytes)?;
-        run_check(&store, stored, loaded, result, &result_bytes, operation_id)
+        let (result, result_bytes) = match inline {
+            Some((res, bytes)) => (Some(res), bytes),
+            None => {
+                let bytes = read_result_bytes(result_uri)?;
+                let parsed = parse_result(result_uri, &bytes)?;
+                (parsed, bytes)
+            }
+        };
+        run_check(
+            &store,
+            stored,
+            loaded,
+            result,
+            &result_bytes,
+            operation_id,
+            syntactic_only,
+        )
     })();
     outcome.map_err(|error| match error {
         StageError::Message(message) => {
@@ -1306,6 +1426,7 @@ fn run_check(
     result: Option<StageResult>,
     result_bytes: &[u8],
     operation_id: &str,
+    syntactic_only: bool,
 ) -> Result<(Value, i32), StageError> {
     let integrity: Vec<_> = loaded
         .visits()
@@ -1323,18 +1444,27 @@ fn run_check(
     let supplied = validate_result(result.as_ref(), &stored, &loaded)?;
     let collection = work::collect(
         stored.work.stage(loaded.current().stage_id())?,
+        &stored.plan,
         loaded.current(),
         &supplied,
     )?;
     for artifact in &collection.artifacts {
         validate_source(&artifact.uri)?;
     }
-    if loaded.artifact_snapshot_directory().is_some()
-        && result
+    let any_passed_judgment = result.as_ref().is_some_and(|r| {
+        r.judgment
             .as_ref()
-            .and_then(|r| r.judgment.as_ref())
             .is_some_and(|j| j.outcome == xdesign::core::RsCheckpointOutcome::Passed)
-    {
+            || r.judgments.iter().any(|entry| {
+                entry
+                    .verdicts
+                    .iter()
+                    .any(|v| v.outcome == xdesign::core::RsCheckpointOutcome::Passed)
+            })
+    });
+    let dev_flow_drifted = xdesign::dev_flow::is_dev_flow_plan_id(&loaded.plan().plan_id)
+        && !loaded.upstream_design_drift().is_empty();
+    if loaded.artifact_snapshot_directory().is_some() && any_passed_judgment && !dev_flow_drifted {
         for change in super::workspace_changes(&loaded) {
             let uri = change["uri"].as_str().ok_or("invalid workspace change")?;
             let current = change["workspace_sha256"].as_str();
@@ -1348,7 +1478,7 @@ fn run_check(
         }
     }
     validate_source(&stored.registry.wish_model_uri)?;
-    let judgment = judge(result.as_ref(), &collection)?;
+    let judgment = build_judge(result.as_ref(), &loaded, &collection)?;
     // The engine's writes are staged in the isolated attempt area; the
     // canonical run record stays at the committed head until publication.
     let attempt_run_uri = stage_run_attempt(
@@ -1409,7 +1539,51 @@ fn run_check(
         artifact_digests: updated,
         removed_artifact_uris: removed,
     })?;
-    let assessments = run.evaluate_gates();
+
+    let mut assessments = run.evaluate_syntactic_gates();
+    if let Some(error) = run.last_error() {
+        return Err(format!("cannot retain assessment: {error}").into());
+    }
+    let syntactic_all_passed = assessments
+        .iter()
+        .all(|a| a.outcome == xdesign::core::RsCheckpointOutcome::Passed)
+        && run.upstream_design_drift().is_empty()
+        && collection.diagnostics.is_empty();
+
+    if syntactic_all_passed && !syntactic_only {
+        let mut supplied_cps: BTreeSet<String> = BTreeSet::new();
+        if let Some(res) = result.as_ref() {
+            if res.judgment.is_some() {
+                for gate in run.active_checkpoints_for_current() {
+                    if gate.kind == xdesign::core::RsCheckKind::Semantic {
+                        supplied_cps.insert(gate.checkpoint_id.clone());
+                    }
+                }
+            }
+            for entry in &res.judgments {
+                supplied_cps.insert(entry.checkpoint_id.clone());
+            }
+        }
+        let exec_verdicts = super::actions::run_semantic_executors(&stored, &run, &supplied_cps)?;
+        if !exec_verdicts.is_empty() {
+            let mut merged = BTreeMap::new();
+            if let Some(res) = result.as_ref() {
+                for entry in &res.judgments {
+                    merged.insert(entry.checkpoint_id.clone(), entry.verdicts.clone());
+                }
+            }
+            for (cp_id, verdicts) in exec_verdicts {
+                merged.entry(cp_id).or_default().extend(verdicts);
+            }
+            run.set_judge(Box::new(xdesign::core::RsMultiCheckpointJudge {
+                verdicts_by_checkpoint: merged,
+                fallback_authority: None,
+            }));
+        }
+    }
+
+    let semantic_assessments = run.evaluate_semantic_gates();
+    assessments.extend(semantic_assessments);
     if let Some(error) = run.last_error() {
         return Err(format!("cannot retain assessment: {error}").into());
     }
@@ -1543,6 +1717,757 @@ fn commit(
         )
         .into()),
     }
+}
+
+/// Execute a declarative in-stage action (`xdesign act WISH_ID ACTION_ID`),
+/// optionally recording produced artifacts atomically into the persistent store.
+pub fn act(
+    id: &str,
+    action_id: &str,
+    dry_run: bool,
+    extra_args: &[String],
+    operation_id: &str,
+    store: &RsStore,
+) -> Result<(Value, i32), StageError> {
+    store::wish_id(id)?;
+    cli::validate_project_write(store)?;
+    if !item_exists(id, store)? {
+        return Err(format!("wish {id} is not initialized in the store").into());
+    }
+    let stored = store::load(id, Some(store))?;
+    let loaded = restore(&stored, Box::new(unjudged()), false)?;
+    if loaded.status() == RsFlowStatus::Completed {
+        return Err("cannot run stage actions on a completed run".into());
+    }
+    let stage_id = loaded.current().stage_id().to_owned();
+    let auto_record = loaded
+        .plan()
+        .action(action_id)
+        .is_some_and(|a| a.auto_record_artifacts);
+    let (resp, digests, resp_uri) =
+        super::actions::run_stage_action(&stored, &loaded, action_id, dry_run, extra_args)?;
+    let exit_code = if resp.status == "ok" { 0 } else { 1 };
+
+    let mut recorded_to_store = false;
+    let mut final_snapshot = loaded.current().artifact_snapshot_digest().to_owned();
+    let mut final_revision = loaded.current().artifact_revision();
+
+    if !dry_run && resp.status == "ok" && auto_record && !digests.is_empty() {
+        let _lock = Lock::acquire(id)?;
+        let writer_stored = store::load_for_writer(id, Some(store))?;
+        let attempt_run_uri = stage_run_attempt(
+            &writer_stored.registry.wish_id,
+            operation_id,
+            &writer_stored.registry.run_record_uri,
+        )?;
+        let mut attempt_stored = writer_stored.clone();
+        attempt_stored.restore_record_uri = attempt_run_uri.clone();
+        let mut run = restore(&attempt_stored, Box::new(unjudged()), false)?;
+        if run.current().stage_id() != stage_id {
+            discard_attempt(id, operation_id);
+            return Err("stage changed while executing action; retry".into());
+        }
+        for digest in &digests {
+            validate_source(&digest.uri)?;
+        }
+        let prior = run.current().artifact_digests();
+        let updated: Vec<_> = digests
+            .iter()
+            .filter(|a| !prior.contains(a))
+            .cloned()
+            .collect();
+        let changed = !updated.is_empty();
+        let named: Vec<String> = if changed {
+            updated.iter().map(|a| a.uri.clone()).collect()
+        } else {
+            digests.iter().map(|a| a.uri.clone()).collect()
+        };
+        run.record_activity(RsActivityEntry {
+            description: format!("Stage action '{action_id}': {}", resp.summary),
+            performed_by: format!("xdesign act:{action_id}"),
+            occurred_at: crate::timestamp(),
+            artifact_uris: named,
+            artifacts_changed: changed,
+            artifact_digests: updated,
+            removed_artifact_uris: vec![],
+        })?;
+        final_snapshot = run.current().artifact_snapshot_digest().to_owned();
+        final_revision = run.current().artifact_revision();
+        let final_state = after_engine(&writer_stored, &attempt_run_uri)?;
+        let mut reply = json!({
+            "schema_version": 1,
+            "command": "act",
+            "wish_id": id,
+            "run_id": run.run_id(),
+            "stage_id": stage_id,
+            "action_id": action_id,
+            "dry_run": false,
+            "status": resp.status,
+            "summary": resp.summary,
+            "produced_artifacts": digests,
+            "report_uri": resp.report_uri,
+            "action_response_uri": resp_uri,
+            "recorded_to_store": true,
+            "artifact_revision": final_revision,
+            "artifact_snapshot_digest": final_snapshot,
+            "details": resp.details,
+            "operation_id": operation_id,
+        });
+        let expected_revision = writer_stored
+            .store_revision
+            .ok_or("persistent act has no expected head")?;
+        let mut metadata = base_metadata(&writer_stored.registry);
+        metadata.insert(
+            "stage_attempt".into(),
+            json!({
+                "base_state_token": writer_stored.token,
+                "action_id": action_id,
+                "command": "act"
+            }),
+        );
+        let mut manifest = Manifest::new(&writer_stored);
+        add_run_materials(&mut manifest, &writer_stored, &run, &attempt_run_uri)?;
+        let response_uri = format!("{}/responses/act-{operation_id}.json", store::directory(id));
+        let response_bytes =
+            serde_json::to_vec_pretty(&reply).map_err(|error| error.to_string())?;
+        let attempts = attempt_directory(id);
+        fs::create_dir_all(&attempts).map_err(|error| format!("cannot create {attempts}: {error}"))?;
+        let attempt_response_uri = stage_attempt_file(
+            &attempts,
+            &format!("response-{operation_id}.json"),
+            &response_bytes,
+        )?;
+        manifest.put_file_from(&attempt_response_uri, &response_uri, "stage-response")?;
+        let request = RsSaveRequest {
+            schema_version: 1,
+            operation_id: operation_id.to_owned(),
+            item_id: id.to_owned(),
+            kind: "wish".into(),
+            expected_revision,
+            metadata,
+            materials: manifest.into_vec(),
+            result: json!({"command": "act", "response": reply, "exit_code": 0}),
+        };
+        let receipt = store.save(&project_root()?, &request).map_err(error)?;
+        let (mut committed_reply, code) = finish_save(&receipt, "act")?;
+        let rev = receipt
+            .revision
+            .ok_or_else(|| format!("committed act operation {operation_id} has no revision"))?;
+        publish_attempt(store, rev, &request)?;
+        discard_attempt(id, operation_id);
+        recorded_to_store = true;
+        if let Some(obj) = committed_reply.as_object_mut() {
+            obj.insert("store_revision".into(), json!(rev));
+            obj.insert("state_token".into(), json!(final_state.token));
+        }
+        let _ = (recorded_to_store, &mut reply);
+        return Ok((committed_reply, code));
+    }
+
+    Ok((
+        json!({
+            "schema_version": 1,
+            "command": "act",
+            "wish_id": id,
+            "run_id": loaded.run_id(),
+            "stage_id": stage_id,
+            "action_id": action_id,
+            "dry_run": dry_run,
+            "status": resp.status,
+            "summary": resp.summary,
+            "produced_artifacts": digests,
+            "report_uri": resp.report_uri,
+            "action_response_uri": resp_uri,
+            "recorded_to_store": recorded_to_store,
+            "artifact_revision": final_revision,
+            "artifact_snapshot_digest": final_snapshot,
+            "details": resp.details,
+        }),
+        exit_code,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HumanWaiverFile {
+    schema_version: u32,
+    wish_id: String,
+    reason: String,
+    #[serde(default)]
+    removed_checkpoints: Vec<String>,
+    #[serde(default)]
+    removed_rules: Vec<String>,
+    #[serde(default)]
+    relaxed_policies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    envelope: Option<xdesign::auth::envelope::SignedEnvelope>,
+}
+
+fn plan_monotone_diff(
+    old_plan: &xdesign::core::RsFlowPlan,
+    new_plan: &xdesign::core::RsFlowPlan,
+) -> (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    BTreeSet<String>,
+) {
+    let mut added_checkpoints = Vec::new();
+    let mut added_rules = Vec::new();
+    let mut removed_checkpoints = Vec::new();
+    let mut removed_rules = Vec::new();
+    let mut relaxed_policies = Vec::new();
+    let mut grown_stages = BTreeSet::new();
+
+    let old_by_id: BTreeMap<&str, &xdesign::core::RsCheckpointSpec> = old_plan
+        .checkpoints
+        .iter()
+        .map(|g| (g.checkpoint_id.as_str(), g))
+        .collect();
+    let new_by_id: BTreeMap<&str, &xdesign::core::RsCheckpointSpec> = new_plan
+        .checkpoints
+        .iter()
+        .map(|g| (g.checkpoint_id.as_str(), g))
+        .collect();
+
+    for (cp_id, new_gate) in &new_by_id {
+        match old_by_id.get(cp_id) {
+            None => {
+                added_checkpoints.push((*cp_id).to_owned());
+                if new_gate.kind == xdesign::core::RsCheckKind::Syntactic {
+                    grown_stages.insert(new_gate.stage_id.clone());
+                }
+            }
+            Some(old_gate) => {
+                if let (Some(old_checker), Some(new_checker)) =
+                    (&old_gate.checker, &new_gate.checker)
+                {
+                    let old_rules: BTreeSet<&str> = old_checker
+                        .rules
+                        .iter()
+                        .map(|r| r.rule_id.as_str())
+                        .collect();
+                    let new_rules: BTreeSet<&str> = new_checker
+                        .rules
+                        .iter()
+                        .map(|r| r.rule_id.as_str())
+                        .collect();
+                    for rule_id in new_rules.difference(&old_rules) {
+                        added_rules.push(format!("{cp_id}:{rule_id}"));
+                        grown_stages.insert(new_gate.stage_id.clone());
+                    }
+                    for rule_id in old_rules.difference(&new_rules) {
+                        removed_rules.push(format!("{cp_id}:{rule_id}"));
+                    }
+                    // Also detect executor byte changes on existing checkpoints as growth.
+                    if old_checker.command_uri != new_checker.command_uri
+                        || old_checker.bundle.as_ref().map(|b| {
+                            b.files
+                                .iter()
+                                .map(|f| f.sha256.as_str())
+                                .collect::<Vec<_>>()
+                        }) != new_checker.bundle.as_ref().map(|b| {
+                            b.files
+                                .iter()
+                                .map(|f| f.sha256.as_str())
+                                .collect::<Vec<_>>()
+                        })
+                    {
+                        if new_rules.is_superset(&old_rules) && old_rules != new_rules {
+                            grown_stages.insert(new_gate.stage_id.clone());
+                        }
+                    }
+                }
+                if let Some(old_policy) = &old_gate.review_policy {
+                    match &new_gate.review_policy {
+                        None => relaxed_policies.push((*cp_id).to_owned()),
+                        Some(new_policy) => {
+                            if new_policy.min_judges < old_policy.min_judges
+                                || new_policy.required_approvals < old_policy.required_approvals
+                                || (old_policy.require_distinct_judges
+                                    && !new_policy.require_distinct_judges)
+                                || (old_policy.require_independent_judge
+                                    && !new_policy.require_independent_judge)
+                                || (old_policy.require_per_criterion_verdicts
+                                    && !new_policy.require_per_criterion_verdicts)
+                                || (old_policy.enforce_goal_scope && !new_policy.enforce_goal_scope)
+                                || (!old_policy.allow_lane_scaling && new_policy.allow_lane_scaling)
+                                || (!old_policy.allow_arbiter_tiebreak
+                                    && new_policy.allow_arbiter_tiebreak)
+                            {
+                                relaxed_policies.push((*cp_id).to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for cp_id in old_by_id.keys() {
+        if !new_by_id.contains_key(cp_id) {
+            removed_checkpoints.push((*cp_id).to_owned());
+        }
+    }
+
+    added_checkpoints.sort();
+    added_rules.sort();
+    removed_checkpoints.sort();
+    removed_rules.sort();
+    relaxed_policies.sort();
+    (
+        added_checkpoints,
+        added_rules,
+        removed_checkpoints,
+        removed_rules,
+        relaxed_policies,
+        grown_stages,
+    )
+}
+
+/// Synchronize an active persistent run with updated checkpoint rules from
+/// `--checks FILE`. Monotone additions are always permitted; removals or
+/// policy relaxations are strictly rejected unless accompanied by a valid
+/// Ed25519 human-signed waiver file.
+pub fn checkpoint_sync(
+    id: &str,
+    checks_uri: &str,
+    waiver_uri: Option<&str>,
+    store: &RsStore,
+) -> Result<Value, StageError> {
+    store::wish_id(id)?;
+    cli::validate_project_write(store)?;
+    if !item_exists(id, store)? {
+        return Err(format!("wish {id} is not initialized in the store").into());
+    }
+    let _lock = Lock::acquire(id)?;
+    let stored = store::load_for_writer(id, Some(store))?;
+    let loaded = restore(&stored, Box::new(unjudged()), false)?;
+    if loaded.status() == RsFlowStatus::Completed {
+        return Err("cannot sync checkpoints on a completed run".into());
+    }
+    let flow_id = stored.registry.flow_id.clone();
+    if flow_id == "wish-verify" {
+        return Err("checkpoint sync is not supported for wish-verify".into());
+    }
+    let checks_bytes = store::read_file(checks_uri)?;
+    let config: RsCheckBindingConfig = serde_json::from_slice(&checks_bytes)
+        .map_err(|error| format!("invalid check binding JSON: {error}"))?;
+    let root = project_root()?;
+    let library = RsCheckpointLibrary::load(&root)
+        .map_err(|error| format!("invalid checkpoint library: {error}"))?;
+
+    let mut new_plan = store::blueprint(&flow_id)?;
+    let library_inputs = match flow_id.as_str() {
+        "dev-flow" | "dev-flow-v2" => xdesign::dev_flow::apply_dev_flow_check_bindings(
+            &mut new_plan,
+            &config,
+            Some(&library),
+        )
+        .map_err(|error| format!("invalid check bindings: {error}"))?,
+        "simple-flow" => apply_check_bindings_with_library(&mut new_plan, &config, &library)
+            .map_err(|error| format!("invalid check bindings: {error}"))?,
+        other => return Err(format!("unsupported flow for checkpoint sync: {other}").into()),
+    };
+
+    let (
+        added_checkpoints,
+        added_rules,
+        removed_checkpoints,
+        removed_rules,
+        relaxed_policies,
+        grown_stages,
+    ) = plan_monotone_diff(&stored.plan, &new_plan);
+
+    let has_relaxation = !removed_checkpoints.is_empty()
+        || !removed_rules.is_empty()
+        || !relaxed_policies.is_empty();
+    let mut waiver_signer_summary: Option<Value> = None;
+    let mut pending_waiver_audit: Option<xdesign::auth::store::VerifiedSigner> = None;
+
+    if has_relaxation {
+        let Some(waiver_path) = waiver_uri else {
+            return Err(format!(
+                "non_monotone_sync: refusing to remove or relax frozen checkpoints without --human-waiver (removed_checkpoints={removed_checkpoints:?}, removed_rules={removed_rules:?}, relaxed_policies={relaxed_policies:?})"
+            )
+            .into());
+        };
+        // Refuse deleting any checkpoint that already carries historical assessments.
+        for cp_id in &removed_checkpoints {
+            let referenced = loaded.visits().iter().any(|visit| {
+                visit
+                    .assessments()
+                    .iter()
+                    .any(|a| a.checkpoint_id == *cp_id)
+            });
+            if referenced {
+                return Err(format!(
+                    "non_monotone_sync: cannot remove checkpoint '{cp_id}' because historical assessments reference it"
+                )
+                .into());
+            }
+        }
+        let waiver_bytes = store::read_file(waiver_path)?;
+        let waiver: HumanWaiverFile = serde_json::from_slice(&waiver_bytes)
+            .map_err(|e| format!("non_monotone_sync: invalid human waiver JSON: {e}"))?;
+        if waiver.schema_version != 1
+            || waiver.wish_id != id
+            || waiver.reason.trim().is_empty()
+        {
+            return Err(
+                "non_monotone_sync: human waiver schema_version, wish_id, or reason is invalid"
+                    .into(),
+            );
+        }
+        let waived_cps: BTreeSet<&str> = waiver
+            .removed_checkpoints
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let waived_rules: BTreeSet<&str> =
+            waiver.removed_rules.iter().map(String::as_str).collect();
+        let waived_policies: BTreeSet<&str> = waiver
+            .relaxed_policies
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if removed_checkpoints
+            .iter()
+            .any(|cp| !waived_cps.contains(cp.as_str()))
+            || removed_rules
+                .iter()
+                .any(|r| !waived_rules.contains(r.as_str()))
+            || relaxed_policies
+                .iter()
+                .any(|cp| !waived_policies.contains(cp.as_str()))
+        {
+            return Err(
+                "non_monotone_sync: human waiver does not cover all removed checkpoints, removed rules, or relaxed policies"
+                    .into(),
+            );
+        }
+        let requires_signed_waiver =
+            xdesign::auth::store::auth_mode(store).map_err(|e| e.to_string())?
+                == xdesign::auth::AuthMode::SignedRequired;
+        if requires_signed_waiver {
+            let envelope = waiver.envelope.as_ref().ok_or_else(|| {
+                "non_monotone_sync: human waiver is missing a signed envelope".to_owned()
+            })?;
+            let payload_value = if waiver.relaxed_policies.is_empty() {
+                json!({
+                    "schema_version": waiver.schema_version,
+                    "wish_id": waiver.wish_id,
+                    "reason": waiver.reason,
+                    "removed_checkpoints": waiver.removed_checkpoints,
+                    "removed_rules": waiver.removed_rules,
+                })
+            } else {
+                json!({
+                    "schema_version": waiver.schema_version,
+                    "wish_id": waiver.wish_id,
+                    "reason": waiver.reason,
+                    "removed_checkpoints": waiver.removed_checkpoints,
+                    "removed_rules": waiver.removed_rules,
+                    "relaxed_policies": waiver.relaxed_policies,
+                })
+            };
+            let payload_bytes = xdesign::auth::crypto::canonical_json_bytes(&payload_value)
+                .map_err(|e| format!("non_monotone_sync: cannot canonicalize waiver payload: {e}"))?;
+            let signer = xdesign::auth::store::verify_envelope(
+                store,
+                envelope,
+                "checkpoint.waiver",
+                id,
+                &payload_bytes,
+                xdesign::auth::Role::Member,
+                true,
+            )
+            .map_err(|e| format!("non_monotone_sync: human waiver signature rejected: {e}"))?;
+            if signer.key.principal_kind != xdesign::auth::PrincipalKind::Human {
+                return Err(format!(
+                    "non_monotone_sync: human waiver requires a 'human' principal key, got '{}'",
+                    signer.key.handle
+                )
+                .into());
+            }
+            waiver_signer_summary = Some(json!({
+                "key_id": signer.key.key_id,
+                "handle": signer.key.handle,
+                "role": signer.key.role,
+                "principal_kind": signer.key.principal_kind,
+            }));
+            pending_waiver_audit = Some(signer);
+        } else {
+            waiver_signer_summary = Some(json!({
+                "mode": "local_unsigned",
+            }));
+        }
+    }
+
+    let dir = store::directory(id);
+    let expected_revision = stored
+        .store_revision
+        .ok_or("persistent wish has no store revision")?;
+    let next_rev = expected_revision
+        .checked_add(1)
+        .ok_or("store revision exhausted")?;
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let executor_files = xdesign::simple_flow::resources::freeze_executors_under(
+        &mut new_plan,
+        &format!("{dir}/executors/sync-r{next_rev}"),
+    )?;
+    let new_plan_bytes = new_plan
+        .freeze_bytes(&stored.registry.plan_uri)
+        .map_err(|e| format!("cannot freeze synced plan: {e:?}"))?;
+
+    // Determine whether the active stage is strictly downstream of any grown stage.
+    let current_stage = loaded.current().stage_id().to_owned();
+    let current_pos = new_plan
+        .stages
+        .iter()
+        .position(|s| s.stage_id == current_stage)
+        .unwrap_or(0);
+    let earliest_grown_upstream: Option<String> = new_plan
+        .stages
+        .iter()
+        .take(current_pos)
+        .find(|s| grown_stages.contains(&s.stage_id))
+        .map(|s| s.stage_id.clone());
+
+    let return_to = earliest_grown_upstream.clone().map(|target_stage| {
+        let mut affected: Vec<String> = added_checkpoints
+            .iter()
+            .filter(|cp_id| {
+                new_plan
+                    .checkpoints
+                    .iter()
+                    .any(|g| g.checkpoint_id == **cp_id && g.stage_id == target_stage)
+            })
+            .cloned()
+            .collect();
+        for rule_ref in &added_rules {
+            if let Some((cp_id, _)) = rule_ref.split_once(':') {
+                if !affected.iter().any(|existing| existing == cp_id) {
+                    affected.push(cp_id.to_owned());
+                }
+            }
+        }
+        let reason = format!(
+            "checkpoint sync tightened upstream stage '{target_stage}' (added_checkpoints={added_checkpoints:?}, added_rules={added_rules:?})"
+        );
+        (target_stage, affected, vec![reason])
+    });
+
+    // Rebuild work definition with unioned inputs for existing frozen paths when no checkpoints are removed.
+    let mut merged_inputs = library_inputs;
+    if removed_checkpoints.is_empty() {
+        for old_stage in &stored.work.stages {
+            if !old_stage.frozen_paths.is_empty() {
+                let slot = merged_inputs.entry(old_stage.stage_id.clone()).or_default();
+                for path in &old_stage.frozen_paths {
+                    if !slot.contains(path) {
+                        slot.push(path.clone());
+                    }
+                }
+                slot.sort();
+            }
+        }
+    }
+    let new_work = WorkDefinition::freeze_with_inputs(
+        &flow_id,
+        &new_plan,
+        &stored.registry.wish_model_uri,
+        &merged_inputs,
+    )?;
+    let new_work_bytes =
+        serde_json::to_vec_pretty(&new_work).map_err(|e| e.to_string())?;
+
+    let attempts = attempt_directory(id);
+    store::state_path(&attempts)?;
+    fs::create_dir_all(&attempts).map_err(|e| format!("cannot create {attempts}: {e}"))?;
+    let attempt_run_uri = stage_run_attempt(id, &operation_id, &stored.registry.run_record_uri)?;
+    let mut attempt_stored = stored.clone();
+    attempt_stored.restore_record_uri = attempt_run_uri.clone();
+    let mut run = restore(&attempt_stored, Box::new(unjudged()), false)?;
+    let returned = run.sync_plan(new_plan.clone(), return_to)?;
+    let new_run_bytes = read_source(&attempt_run_uri)?;
+
+    let mut new_registry = stored.registry.clone();
+    let old_plan_sha256 = stored.registry.plan_sha256.clone();
+    new_registry.plan_sha256 = new_plan.plan_sha256.clone();
+    new_registry.work_sha256 = sha256_bytes(&new_work_bytes);
+    let new_registry_bytes =
+        serde_json::to_vec_pretty(&new_registry).map_err(|e| e.to_string())?;
+
+    let attempt_registry_uri =
+        stage_attempt_file(&attempts, &format!("sync-registry-{operation_id}.json"), &new_registry_bytes)?;
+    let attempt_plan_uri =
+        stage_attempt_file(&attempts, &format!("sync-plan-{operation_id}.json"), &new_plan_bytes)?;
+    let attempt_work_uri =
+        stage_attempt_file(&attempts, &format!("sync-work-{operation_id}.json"), &new_work_bytes)?;
+
+    let registry_uri = format!("{dir}/registry.json");
+    let mut manifest = Manifest::new(&stored);
+    manifest.put_file_from(&attempt_registry_uri, &registry_uri, "registration")?;
+    manifest.put_file_from(&attempt_plan_uri, &new_registry.plan_uri, "frozen-plan")?;
+    if old_plan_sha256 != new_plan.plan_sha256 {
+        let retained_plan_uri = match run.artifact_snapshot_directory() {
+            Some(directory) => format!("{directory}/{old_plan_sha256}"),
+            None => format!("{dir}/artifact-snapshots/{old_plan_sha256}"),
+        };
+        manifest
+            .entries
+            .entry(retained_plan_uri.clone())
+            .or_insert(RsSaveMaterial {
+                uri: retained_plan_uri,
+                role: "frozen-plan-history".into(),
+                sha256: old_plan_sha256.clone(),
+                source: None,
+            });
+    }
+    manifest.put_file_from(&attempt_work_uri, &new_registry.work_uri, "frozen-work")?;
+    manifest.put_file_from(&attempt_run_uri, &new_registry.run_record_uri, "run-record")?;
+    manifest.put_file(&new_registry.wish_model_uri, "wish-source")?;
+    // Preserve previous revision's executors and add the newly frozen executors.
+    for prev in stored.materials.iter().filter(|m| m.role == "checker-executor") {
+        manifest.put_expected(&prev.uri, "checker-executor", &prev.sha256)?;
+    }
+    for file in &executor_files {
+        manifest.put_expected(&file.uri, "checker-executor", &file.sha256)?;
+    }
+    // Preserve any artifact snapshots, reports, and retained materials from previous head.
+    for prev in &stored.materials {
+        if !manifest.entries.contains_key(&prev.uri) {
+            manifest.entries.insert(
+                prev.uri.clone(),
+                RsSaveMaterial {
+                    uri: prev.uri.clone(),
+                    role: prev.role.clone(),
+                    sha256: prev.sha256.clone(),
+                    source: None,
+                },
+            );
+        }
+    }
+    // Add newly retained artifact snapshot if sync forced a return from an active stage.
+    if let Some(directory) = run.artifact_snapshot_directory() {
+        for visit in run.visits() {
+            if matches!(
+                visit.status(),
+                xdesign::core::RsStageStatus::Completed | xdesign::core::RsStageStatus::Rejected
+            ) {
+                for artifact in visit.artifact_digests() {
+                    let retained = format!("{directory}/{}", artifact.sha256);
+                    if !manifest.entries.contains_key(&retained) {
+                        manifest.put_expected(&retained, "artifact-snapshot", &artifact.sha256)?;
+                    }
+                }
+            }
+        }
+    }
+
+    let recheck_required = returned || grown_stages.contains(&current_stage);
+    let reply = json!({
+        "schema_version": 1,
+        "ok": true,
+        "wish_id": id,
+        "flow_id": flow_id,
+        "store_revision": next_rev,
+        "operation_id": operation_id,
+        "old_plan_sha256": old_plan_sha256,
+        "new_plan_sha256": new_plan.plan_sha256,
+        "added_checkpoints": added_checkpoints,
+        "added_rules": added_rules,
+        "removed_checkpoints": removed_checkpoints,
+        "removed_rules": removed_rules,
+        "relaxed_policies": relaxed_policies,
+        "grown_stages": grown_stages.into_iter().collect::<Vec<_>>(),
+        "recheck_required": recheck_required,
+        "returned_to_stage": earliest_grown_upstream,
+        "waiver_signed_by": waiver_signer_summary,
+        "run_status": run.status(),
+        "current_stage": run.current().stage_id(),
+        "current_visit_index": run.current().visit_index(),
+    });
+    let response_uri = format!("{dir}/responses/sync-{operation_id}.json");
+    let response_bytes = serde_json::to_vec_pretty(&reply).map_err(|e| e.to_string())?;
+    let attempt_response_uri = stage_attempt_file(
+        &attempts,
+        &format!("sync-response-{operation_id}.json"),
+        &response_bytes,
+    )?;
+    manifest.put_file_from(&attempt_response_uri, &response_uri, "stage-response")?;
+
+    let mut metadata = base_metadata(&new_registry);
+    metadata.insert(
+        "checkpoint_sync".into(),
+        json!({
+            "old_plan_sha256": old_plan_sha256,
+            "new_plan_sha256": new_plan.plan_sha256,
+            "added_checkpoints": reply["added_checkpoints"],
+            "added_rules": reply["added_rules"],
+            "removed_checkpoints": reply["removed_checkpoints"],
+            "removed_rules": reply["removed_rules"],
+            "relaxed_policies": reply["relaxed_policies"],
+            "recheck_required": recheck_required,
+            "returned_to_stage": reply["returned_to_stage"],
+            "waiver_signed_by": reply["waiver_signed_by"],
+        }),
+    );
+
+    let request = RsSaveRequest {
+        schema_version: 1,
+        operation_id: operation_id.clone(),
+        item_id: id.to_owned(),
+        kind: "wish".into(),
+        expected_revision,
+        metadata,
+        materials: manifest.into_vec(),
+        result: json!({"command": "checkpoint-sync", "response": reply, "exit_code": 0}),
+    };
+
+    let receipt = store.save(&project_root()?, &request).map_err(error)?;
+    let _ = fs::remove_file(&attempt_registry_uri);
+    let _ = fs::remove_file(&attempt_plan_uri);
+    let _ = fs::remove_file(&attempt_work_uri);
+    let _ = fs::remove_file(&attempt_response_uri);
+    discard_attempt(id, &operation_id);
+
+    if receipt.outcome != RsOperationOutcome::Committed {
+        return Err(format!(
+            "revision_conflict: checkpoint sync did not commit (operation_id={operation_id})"
+        )
+        .into());
+    }
+
+    // Publish committed bytes atomically into canonical cache projections.
+    store::replace_state(&registry_uri, &new_registry_bytes)?;
+    store::replace_state(&new_registry.plan_uri, &new_plan_bytes)?;
+    store::replace_state(&new_registry.work_uri, &new_work_bytes)?;
+    store::replace_state(&new_registry.run_record_uri, &new_run_bytes)?;
+    publish_parent(&response_uri)?;
+    let _ = store::replace_state(&response_uri, &response_bytes);
+
+    if let Some(signer) = pending_waiver_audit {
+        xdesign::auth::store::record_audit_entry(
+            store,
+            &signer,
+            "accepted",
+            json!({
+                "wish_id": id,
+                "action": "checkpoint.waiver",
+                "new_plan_sha256": new_plan.plan_sha256,
+                "removed_checkpoints": reply["removed_checkpoints"],
+                "removed_rules": reply["removed_rules"],
+                "relaxed_policies": reply["relaxed_policies"],
+            }),
+        )
+        .map_err(|e| format!("checkpoint sync committed but waiver audit failed: {e}"))?;
+    }
+
+    Ok(reply)
 }
 
 #[cfg(test)]

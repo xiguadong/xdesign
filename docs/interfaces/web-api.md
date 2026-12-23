@@ -33,9 +33,11 @@ The JSON envelope has exactly one of two shapes. Success carries `data`; failure
 | --- | --- | --- |
 | 200 | Success, including a blocked stage check that returned the CLI's blocked response | `ok:true` |
 | 400 | Invalid request: bad JSON, missing or invalid field, unknown artifact file, or invalid judgment/checks payload | `ok:false` |
+| 401 | Write authentication failed in `signed_required` mode: missing signature, invalid signature, unregistered key, revoked key, stale timestamp, or store mismatch | `ok:false` |
+| 403 | Authenticated key lacks required authority (`owner` role for key management, or `human` principal kind for human semantic judgments) | `ok:false` |
 | 404 | Unknown route, unknown wish, requested material not present in the revision, or material not retained | `ok:false` |
 | 405 | Method other than `GET`/`POST` on a known route | `ok:false` |
-| 409 | State conflict: the wish already exists or is already delivered | `ok:false` |
+| 409 | State conflict: the wish already exists or is already delivered, key conflict, last-owner protection, or replayed nonce | `ok:false` |
 | 413 | Request body or requested material above its size limit | `ok:false` |
 | 500 | A lifecycle command failed, or an unexpected server condition | `ok:false` |
 
@@ -85,6 +87,8 @@ routes are described in [§4](#i19).
 | `project_root` | string | Absolute project root the server changed into |
 | `store_root` | string | Absolute store root in use |
 | `store_present` | boolean | Whether the store exists at `store_root` |
+| `store_id` | string or null | Operational store UUID when a store is present |
+| `auth_mode` | string | `local_unsigned` or `signed_required` |
 | `now` | string | Server time, RFC 3339 |
 
 ### 2.2 `GET /api/flows`
@@ -334,17 +338,55 @@ version; a built-in entry is read-only. The routes are display/authoring surface
 run authority: they never execute a checker and never alter a registered run's frozen
 plan.
 
-## 5. Control position and limits
+<a id="i24"></a>
 
-This is a local operator interface, not a service contract. It binds loopback, has no
-authentication or authorization layer, no TLS, no remote or multi-user deployment, and no
-compatibility promise beyond this branch; the interface has no frozen baseline. The page
-is not the documentation site, does not use its interface, and does not read the docs
-tree. The API is not a second record authority: every durable write is the invoked CLI's,
-the checkpoint save writes project authoring source through the CLI, and the recorded plan,
-assessments, and evidence remain the authority for what happened. Verification design for
-this contract is [WEB-01 to WEB-05](../verification/design.md#d96) and
-[WEB2-01 to WEB2-05](../verification/design.md#d104); executed acceptance and retained
+## 5. Signed write authentication and audit endpoints
+
+When a single-source project initializes write authentication (`xdesign project auth init`),
+the project switches from `local_unsigned` to `signed_required`. Read routes (`GET`)
+remain unauthenticated; every mutating `POST` route requires an Ed25519
+(`xdesign-ed25519-v1`) signed envelope carried in the `X-XDesign-Signature` header
+(unpadded base64url canonical JSON).
+
+The envelope binds `store_id`, `action`, `target`, `nonce`, `signed_at` (within clock-skew
+bounds), `payload_sha256` (SHA-256 of the raw request body), and `key_id`. Two roles are
+defined: `owner` (key administration plus all project writes) and `member` (all project
+writes except key administration). Keys also declare `principal_kind` (`human` or `agent`);
+an `agent` key is rejected with `403 human_authority_required` if it submits a semantic
+judgment claiming `authority: "human"`.
+
+| Method and path | Auth required | Purpose |
+| --- | --- | --- |
+| `GET /api/auth/status` | No | Auth mode, `store_id`, active/total key counts, audit count, head audit hash, supported algorithms |
+| `GET /api/auth/keys` | No | Registered public keys (active and revoked; private seeds are never stored on the server) |
+| `GET /api/auth/audit?limit=N` | No | Live cryptographic audit verification status plus recent hash-chained signed audit entries |
+| `POST /api/auth/whoami` | Yes (`owner` or `member`) | Verify the caller's signed envelope and return the registered key metadata |
+| `POST /api/auth/keys` | Yes (`owner`) | Register a member or owner key from a self-signed registration object or `xdreg1:...` token |
+| `POST /api/auth/keys/revoke` | Yes (`owner`) | Soft-revoke a key (retained for historical audit verification; the last active owner is protected) |
+
+State is stored natively in `RsStore` as append-only items `auth-registry` and `auth-audit`
+without altering `schema_version = 1`. Nonces are consumed atomically through
+`operations.operation_id` (`auth-nonce-<nonce>`), preventing replay across restarts.
+Offline integrity verification runs via `xdesign audit verify`.
+
+Implementation files for this extension: `src/auth/mod.rs`, `src/auth/crypto.rs`,
+`src/auth/identity.rs`, `src/auth/envelope.rs`, `src/auth/store.rs`, `src/auth/target.rs`,
+`src/auth/client.rs`, `src/auth/cli.rs`, and integration suite `tests/auth_signed_writes.rs`.
+
+## 6. Control position and limits
+
+This is a local operator interface and single-source signed write gateway. It binds
+loopback by default and relies on SSH port forwarding or an external TLS reverse proxy for
+transport confidentiality when accessed across machines; write authentication and audit
+attribution are enforced cryptographically through Ed25519 envelopes whenever
+`signed_required` mode is enabled, while `local_unsigned` projects retain backward-compatible
+single-user local behavior. The page is not the documentation site, does not use its
+interface, and does not read the docs tree. The API is not a second record authority: every
+durable write is the invoked CLI's or the single-store registry/audit transaction, the
+checkpoint save writes project authoring source through the CLI, and the recorded plan,
+assessments, signed audit trail, and evidence remain the authority for what happened.
+Verification design for this contract is [WEB-01 to WEB-05](../verification/design.md#d96)
+and [WEB2-01 to WEB2-05](../verification/design.md#d104); executed acceptance and retained
 command evidence belong to the branch's execution record, not to this page.
 
 The planned [worktree location extension](worktree-store.md#i22) specifies one effective root for reads, health and all lifecycle children, same-ID backend inspection and fail-closed location errors. Its new selectors and status behavior remain designed-only.

@@ -8,6 +8,10 @@ use super::{
 use std::path::Path;
 use uuid::Uuid;
 
+pub(crate) fn has_supported_wish_extension(uri: &str) -> bool {
+    uri.ends_with(".sysml") || uri.ends_with(".json") || uri.ends_with(".md")
+}
+
 pub fn create_run(
     plan: RsFlowPlan,
     wish_model_uri: String,
@@ -17,7 +21,7 @@ pub fn create_run(
 ) -> Result<RsFlowRun, RsPlanError> {
     plan.validate()?;
     if !valid_relative_path(&wish_model_uri)
-        || !wish_model_uri.ends_with(".sysml")
+        || !has_supported_wish_extension(&wish_model_uri)
         || !Path::new(&wish_model_uri).is_file()
     {
         return Err(RsPlanError::MissingWishModelUri);

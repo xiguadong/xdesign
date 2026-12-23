@@ -983,3 +983,40 @@ independent prose judgments. Existing SimpleFlow figures, gates and class/name/
 layer routes are unchanged; no locale inference, automatic migration, remote
 retrieval, parallel editable catalog, new diagram or flow/controller change is
 introduced.
+
+<a id="d123"></a>
+
+## 11. Reader-first schema 2.0 release design
+
+Schema 2.0 (`xdesign-sysml-docs@2.0.0`, digest version `"4"`) addresses field feedback
+from downstream engineering projects (notably `Hole`) where schema 1.x managed pages
+required repeated manual rewriting before human engineers could read them cleanly.
+
+### 11.1 Architectural shifts
+
+1. **Physical separation of machine metadata and human narrative**: Identity
+   (`document_kit`), `status`, `revision`, `model_sources`, cross-document `trace`, and
+   diagram provenance (`diagrams: [{id, kind, asset, concern, model_view, status,
+   companions, limits}]`) move into deterministic stdlib-parsed YAML frontmatter. The
+   Markdown body drops all per-section `**Field:**` boilerplate, top compliance walls,
+   and raw JSON `diagram_decisions` blobs.
+2. **Consolidated six-entry bilingual catalog**: The 21 overlapping schema 1.3 forms
+   consolidate into six high-signal templates across the five core classes—`system-requirements`,
+   `architecture-overview`, `subsystem-pipeline`, `module-design`, `boundary-protocol`,
+   and `verification-plan`—each with `en` and `zh-CN` variants, realistic `PulseCore`
+   engineering examples, explicit `anti_scope` exclusions, and mandatory
+   `design_questions` checklists.
+3. **One-line causal captions and Mermaid/Markdown readability checks**: Both canonical
+   SVGs and inline Mermaid diagrams take a single-line caption in the body paired 1-to-1
+   with frontmatter `diagrams:` metadata. `xdesign_doc_kit/v2.py` deterministically
+   flags Mermaid v11 subgraph-to-subgraph edges (`mermaid-subgraph-edge`), overcrowded
+   flowcharts (`mermaid-node-overload`), Python-Markdown 2-space nested list collapses
+   (`markdown-two-space-nested-list`), legacy six-field caption walls in v2 body prose
+   (`diagram-caption-bloat`), and frontmatter/body diagram mismatches
+   (`diagram-metadata-mismatch`), while returning `design_review_checklist` for
+   independent semantic review.
+4. **Preserved compatibility closure**: Exact byte-for-byte `1.3.0` resources are
+   retained under `compatibility/v1.3.0/` alongside `v1.0.0`, `v1.1.0`, and `v1.2.0`
+   so existing projects with legacy pages continue validating and updating without
+   migration.
+

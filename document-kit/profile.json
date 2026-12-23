@@ -1,7 +1,7 @@
 {
-  "schema_version": "1.3",
+  "schema_version": "2.0",
   "profile_id": "xdesign-sysml-docs",
-  "version": "1.3.0",
+  "version": "2.0.0",
   "rules_file": "RULES.md",
   "skill_file": "SKILL.md",
   "rule_ids": [
@@ -30,66 +30,27 @@
     "requirements": {
       "path_template": "docs/requirements/{name}.md",
       "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-requirements"
+      "default_template_id": "system-requirements"
     },
     "architecture": {
       "path_template": "docs/architecture/{name}.md",
       "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-architecture"
+      "default_template_id": "architecture-overview"
     },
     "design": {
       "path_template": "docs/design/{name}.md",
       "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-design"
+      "default_template_id": "module-design"
     },
     "interface": {
       "path_template": "docs/interfaces/{name}.md",
       "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-interface"
+      "default_template_id": "boundary-protocol"
     },
     "verification": {
       "path_template": "docs/verification/{name}.md",
       "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-verification"
-    },
-    "api-design": {
-      "path_template": "docs/design/api/{layer}/{name}.md",
-      "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-api-design",
-      "selector_kind": "api",
-      "allowed_layers": [
-        "core",
-        "simple-flow",
-        "wish-verify",
-        "storage"
-      ],
-      "reserved_names": [
-        "index"
-      ]
-    },
-    "flow-index": {
-      "path_template": "docs/design/flows/{name}/index.md",
-      "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-flow-index",
-      "selector_kind": "flow"
-    },
-    "flow-definition": {
-      "path_template": "docs/design/flows/{name}/definition.md",
-      "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-flow-definition",
-      "selector_kind": "flow"
-    },
-    "flow-implementation": {
-      "path_template": "docs/design/flows/{name}/implementation.md",
-      "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-flow-implementation",
-      "selector_kind": "flow"
-    },
-    "flow-views": {
-      "path_template": "docs/design/flows/{name}/views.md",
-      "filename_pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-      "default_template_id": "generic-flow-views",
-      "selector_kind": "flow"
+      "default_template_id": "verification-plan"
     }
   },
   "anchor_policy": {
@@ -100,6 +61,7 @@
     "id_prefixes": [
       "A",
       "B",
+      "C",
       "D",
       "R",
       "F",
@@ -114,7 +76,8 @@
       ],
       "architecture": [
         "A",
-        "B"
+        "B",
+        "C"
       ],
       "design": [
         "D"
@@ -124,43 +87,18 @@
       ],
       "verification": [
         "V"
-      ],
-      "api-design": [
-        "U"
-      ],
-      "flow-index": [
-        "D"
-      ],
-      "flow-definition": [
-        "D"
-      ],
-      "flow-implementation": [
-        "D"
-      ],
-      "flow-views": [
-        "D"
       ]
     }
   },
   "figure_block": {
-    "required": "when_model_figure_embedded",
-    "field_tokens": {
-      "Question": "question",
-      "Model view": "model_view",
-      "Companions": "companions",
-      "Status": "status",
-      "Reading": "reading",
-      "Limits": "limits"
-    },
+    "style": "single-line-caption-plus-frontmatter",
+    "required": "for_every_svg_and_mermaid_diagram",
     "statuses": [
       "renderable-now",
       "planned",
-      "table-substitute",
-      "external-tool"
-    ],
-    "software_claim_qualifiers": [
       "designed-only",
-      "implemented"
+      "implemented",
+      "external-tool"
     ],
     "label_format": "Figure <section-id>-<ordinal>",
     "asset_directory": "assets",
@@ -170,9 +108,21 @@
       "zh-CN": "templates/figure-block.zh-CN.md"
     }
   },
+  "diagram_rules": {
+    "forbid_mermaid_subgraph_edges": true,
+    "max_mermaid_nodes": 20,
+    "require_single_line_caption": true,
+    "forbid_legacy_six_field_body_wall": true,
+    "forbid_two_space_nested_lists": true,
+    "direction_semantics": {
+      "io_overview": "LR",
+      "layered_architecture": "TB (parallel layers horizontal, sequential flow vertical)",
+      "sequential_pipeline": "TB or LR along one primary axis without subgraph-to-subgraph edges"
+    }
+  },
   "validation": {
     "template_scope": "managed_documents_only",
-    "managed_marker": "<!-- document-kit: profile={profile_id}@{version} class={document_class} template={template_id} language={language} contract={contract_sha256} digest-version={contract_digest_version} -->",
+    "identity_location": "yaml_frontmatter",
     "no_placeholder_acceptance": true,
     "placeholder_patterns": [
       "\\{\\{[^}]+\\}\\}",
@@ -212,6 +162,13 @@
       "root": "compatibility/v1.2.0",
       "contract_sha256": "a4ab976f05769bff34f3b6d3acd0de1dafb728dcf372d099fc3ac938758cf698",
       "contract_digest_version": "2"
+    },
+    {
+      "profile_id": "xdesign-sysml-docs",
+      "version": "1.3.0",
+      "root": "compatibility/v1.3.0",
+      "contract_sha256": "cd07b9f3dc2b429dc485d9f401d072028b848d7c8d9144be67916a7d81e56f34",
+      "contract_digest_version": "3"
     }
   ],
   "language_policy": {

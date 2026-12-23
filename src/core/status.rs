@@ -15,6 +15,8 @@ pub enum RsStageStatus {
     Pending,
     Active,
     Blocked,
+    /// Explicit failure that triggered automatic rollback to `on_reject_stage_id`.
+    Rejected,
     Completed,
 }
 
@@ -45,6 +47,8 @@ pub enum RsJudgeAuthority {
 #[serde(rename_all = "snake_case")]
 pub enum RsAdvanceOutcome {
     EnterNextStage,
+    /// Roll back to an upstream stage with a new visit index.
+    ReturnToStage,
     CompleteRun,
     RemainBlocked,
 }
@@ -83,4 +87,16 @@ pub enum RsGateError {
     JudgmentRefused,
     JudgeNotPermitted,
     MissingEvidence,
+    /// Judge identity matches an upstream design or implement author.
+    AuthorConflict,
+    /// Insufficient verdicts or approvals below `required_approvals`.
+    QuorumNotMet,
+    /// Duplicate judge identity when `require_distinct_judges` is true.
+    DuplicateJudge,
+    /// Missing explicit verdict for one or more declared criteria.
+    IncompleteCriteria,
+    /// Out-of-scope deferred item treated as a blocking failure.
+    ScopeViolation,
+    /// Approved upstream design or key artifact drifted on disk.
+    WorkspaceDrift,
 }

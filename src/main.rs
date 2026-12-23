@@ -116,8 +116,10 @@ fn run_demo(args: &[String]) -> Result<(), String> {
     if !plan_uri.starts_with("cache/") || !record_uri.starts_with("cache/") {
         return Err("plan and record output must be under cache/".into());
     }
-    if !Path::new(&wish).is_file() || !wish.ends_with(".sysml") {
-        return Err("wish model must be an existing .sysml file".into());
+    if !Path::new(&wish).is_file()
+        || !(wish.ends_with(".sysml") || wish.ends_with(".json") || wish.ends_with(".md"))
+    {
+        return Err("wish model must be an existing .json, .md, or .sysml file".into());
     }
     if !Path::new(&verification_evidence).is_file() {
         return Err("verification evidence file is missing".into());
@@ -207,8 +209,10 @@ fn run_wish_verify_demo(args: &[String]) -> Result<(), String> {
     if !plan_uri.starts_with("cache/") || !record_uri.starts_with("cache/") {
         return Err("plan and record output must be under cache/".into());
     }
-    if !Path::new(&wish).is_file() || !wish.ends_with(".sysml") {
-        return Err("wish model must be an existing .sysml file".into());
+    if !Path::new(&wish).is_file()
+        || !(wish.ends_with(".sysml") || wish.ends_with(".json") || wish.ends_with(".md"))
+    {
+        return Err("wish model must be an existing .json, .md, or .sysml file".into());
     }
     if !Path::new(&verify_evidence).is_file() {
         return Err("verification evidence file is missing".into());
@@ -284,13 +288,84 @@ fn main() {
             }
         }
     }
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("identity" | "project" | "key" | "audit" | "target" | "whoami")
+    ) {
+        let (reply, code) = match args[1].as_str() {
+            "identity" => xdesign::auth::cli::dispatch_identity(&args[2..]),
+            "project" => xdesign::auth::cli::dispatch_project(&args[2..]),
+            "key" => xdesign::auth::cli::dispatch_key(&args[2..]),
+            "audit" => xdesign::auth::cli::dispatch_audit(&args[2..]),
+            "target" => xdesign::auth::cli::dispatch_target(&args[2..]),
+            "whoami" => xdesign::auth::cli::dispatch_whoami(&args[2..]),
+            _ => unreachable!(),
+        };
+        let rendered = serde_json::to_string_pretty(&reply).expect("JSON auth response");
+        if reply["ok"] == true {
+            println!("{rendered}");
+        } else {
+            eprintln!("{rendered}");
+        }
+        std::process::exit(code);
+    }
     if args.get(1).map(String::as_str) == Some("checkpoint") {
-        let (reply, code) = xdesign::checkpoint::cli::dispatch(&args[2..]);
+        if args.get(2).map(String::as_str) == Some("sync") {
+            let (reply, code) = stage_cli::dispatch_checkpoint_sync(&args[3..]);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reply).expect("JSON checkpoint sync response")
+            );
+            std::process::exit(code);
+        }
+        if args.get(2).map(String::as_str) == Some("waive") {
+            let (reply, code) = stage_cli::dispatch_checkpoint_waive(&args[3..]);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reply).expect("JSON checkpoint waive response")
+            );
+            std::process::exit(code);
+        }
+        let (reply, code) = match xdesign::auth::cli::has_remote_selector(&args[2..]) {
+            Ok(Some((url, key))) => {
+                xdesign::auth::cli::dispatch_remote_checkpoint(&args[2..], &url, key.as_deref())
+            }
+            Ok(None) => xdesign::checkpoint::cli::dispatch(&args[2..]),
+            Err(err) => (
+                serde_json::json!({"ok": false, "error": {"code": err.code, "message": err.message}}),
+                2,
+            ),
+        };
         println!(
             "{}",
             serde_json::to_string(&reply).expect("JSON checkpoint response")
         );
         std::process::exit(code);
+    }
+    if args.get(1).map(String::as_str) == Some("pm") {
+        let (reply, code) = xdesign::pm::dispatch(&args[2..]);
+        let rendered = serde_json::to_string_pretty(&reply).expect("JSON pm response");
+        if reply["ok"] == true {
+            println!("{rendered}");
+        } else {
+            eprintln!("{rendered}");
+        }
+        std::process::exit(code);
+    }
+    if args.get(1).map(String::as_str) == Some("locks") {
+        match stage_cli::locks::dispatch_locks(&args[2..]) {
+            Ok((reply, code)) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reply).expect("JSON locks response")
+                );
+                std::process::exit(code);
+            }
+            Err(error) => {
+                eprintln!("xdesign locks: {error}");
+                std::process::exit(2);
+            }
+        }
     }
     if args.get(1).map(String::as_str) == Some("store") {
         let (reply, code) = xdesign::storage::cli::dispatch(&args[2..]);
@@ -304,8 +379,24 @@ fn main() {
     }
     if matches!(
         args.get(1).map(String::as_str),
-        Some("init" | "next" | "check" | "inspect")
+        Some("init" | "next" | "check" | "act" | "signoff" | "verify" | "inspect")
     ) {
+        match xdesign::auth::cli::has_remote_selector(&args[1..]) {
+            Ok(Some((url, key))) => {
+                let (reply, code) =
+                    xdesign::auth::cli::dispatch_remote_stage(&args[1..], &url, key.as_deref());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reply).expect("JSON remote response")
+                );
+                std::process::exit(code);
+            }
+            Err(err) => {
+                eprintln!("xdesign: {err}");
+                std::process::exit(2);
+            }
+            Ok(None) => {}
+        }
         match stage_cli::dispatch(&args[1..]) {
             Ok((reply, code)) => {
                 println!(

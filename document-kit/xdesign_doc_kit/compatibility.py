@@ -182,9 +182,9 @@ def identity(contract: Mapping[str, Any], document_class: str | None = None,
                   "document_class": document_class, "template_id": template_id,
                   "contract_sha256": contract["contract_sha256"],
                   "contract_digest_version": contract["contract_digest_version"]}
-        if contract["contract_digest_version"] == "3":
+        if contract["contract_digest_version"] in ("3", "4"):
             if language not in profile["language_policy"]["supported_ids"]:
-                raise _error("registry-mismatch", "A schema 1.3 effective identity requires a supported language", "DOC-002")
+                raise _error("registry-mismatch", f"A schema {profile['schema_version']} effective identity requires a supported language", "DOC-002")
             result["language"] = language
         elif language is not None:
             raise _error("registry-mismatch", "A historical effective identity cannot carry language", "DOC-002")
@@ -219,7 +219,7 @@ def registry_entry(effective_identity: Mapping[str, Any], relative: str) -> dict
               "contract_sha256": effective_identity["contract_sha256"],
               "template_id": effective_identity["template_id"],
               "contract_digest_version": effective_identity["contract_digest_version"]}
-    if effective_identity["contract_digest_version"] == "3":
+    if effective_identity["contract_digest_version"] in ("3", "4"):
         result["language"] = effective_identity["language"]
     return result
 
@@ -264,6 +264,20 @@ def digest_v3(resources: Mapping[str, bytes]) -> str:
     return hasher.hexdigest()
 
 
+def digest_v4(resources: Mapping[str, bytes]) -> str:
+    hasher = hashlib.sha256()
+    hasher.update(b"xdesign-doc-kit-contract\0")
+    hasher.update(b"4\0")
+    for path in sorted(resources, key=lambda value: value.encode("utf-8")):
+        data = resources[path]
+        hasher.update(path.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(str(len(data)).encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(data)
+    return hasher.hexdigest()
+
+
 def selected_spec(contract: Mapping[str, Any], document_class: str,
                   template_id: str | None, language: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     from .catalog import select_template
@@ -277,7 +291,8 @@ def resolve_document(contract: Mapping[str, Any], entry: Mapping[str, Any], text
     identity_keys = ("profile_id", "version", "class", "template_id", "language", "contract_sha256",
                      "contract_digest_version")
     first_line = text.split("\n", 1)[0]
-    if any(entry.get(key) == zero for key in identity_keys) or f"contract={zero}" in first_line:
+    if any(entry.get(key) == zero for key in identity_keys) or f"contract={zero}" in first_line \
+            or f"contract_sha256: {zero}" in text[:600] or f'contract_sha256: "{zero}"' in text[:600]:
         raise _error("registry-mismatch", "Target identity contains the stored-example sentinel",
                      "DOC-002", registry_relative, 1)
     document_class = entry.get("class")
@@ -301,25 +316,33 @@ def resolve_document(contract: Mapping[str, Any], entry: Mapping[str, Any], text
             and entry.get("contract_sha256") == contract["contract_sha256"]:
         template_id = entry.get("template_id")
         digest_version = entry.get("contract_digest_version")
-        expected_digest = "3" if profile.get("schema_version") == "1.3" else "2"
+        schema = profile.get("schema_version")
+        expected_digest = "4" if schema == "2.0" else "3" if schema == "1.3" else "2"
         if not isinstance(template_id, str) or digest_version != expected_digest:
             raise _error("registry-mismatch", "Managed template identity is incomplete", "DOC-002", registry_relative)
         if expected_digest == "2" and "language" in entry:
             raise _error("registry-mismatch", "A historical registry identity cannot carry language", "DOC-002", registry_relative)
-        language = entry.get("language") if expected_digest == "3" else None
-        if expected_digest == "3" and language not in profile["language_policy"]["supported_ids"]:
+        language = entry.get("language") if expected_digest in ("3", "4") else None
+        if expected_digest in ("3", "4") and language not in profile["language_policy"]["supported_ids"]:
             raise _error("registry-mismatch", "Persisted language is missing or unsupported", "DOC-002", registry_relative)
         try:
             spec, effective = selected_spec(contract, document_class, template_id, language)
         except DocumentKitError as error:
             raise _error("registry-mismatch", "Registry template, language, or class differs from the selected catalog",
                          "DOC-002", registry_relative) from error
+        if expected_digest == "4":
+            from .v2 import frontmatter_identity
+            fm_id = frontmatter_identity(text, registry_relative)
+            if fm_id != effective:
+                raise _error("registry-mismatch", "Frontmatter identity differs from effective identity", "DOC-002",
+                             registry_relative, 1)
+            return spec, contract, effective
         if not text.startswith(marker(effective) + "\n"):
             raise _error("registry-mismatch", "Managed marker differs from effective identity", "DOC-002",
                          registry_relative, 1)
         return spec, contract, effective
 
-    if profile.get("schema_version") in ("1.2", "1.3"):
+    if profile.get("schema_version") in ("1.2", "1.3", "2.0"):
         def children(c):
             for child in c.get("compatibility_contracts", []):
                 yield child
@@ -346,7 +369,7 @@ def resolve_document(contract: Mapping[str, Any], entry: Mapping[str, Any], text
         raise _error("unsupported-legacy-identity", "Bundled v1 compatibility resources are unavailable",
                      "DOC-002", registry_relative)
 
-    looks_versioned = (entry.get("contract_digest_version") in ("2", "3") or entry.get("template_id") is not None
+    looks_versioned = (entry.get("contract_digest_version") in ("2", "3", "4") or entry.get("template_id") is not None
                        or " digest-version=" in first_line or " template=" in first_line or "language" in entry)
     if looks_versioned:
         raise _error("registry-mismatch", "Document belongs to a different managed release or identity; select its original pack",

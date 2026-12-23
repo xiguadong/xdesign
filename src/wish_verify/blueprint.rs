@@ -12,14 +12,16 @@ pub fn wish_verify_flow_plan() -> RsFlowPlan {
             agent_may_judge: true,
             human_may_judge: true,
             library: None,
+            review_policy: None,
+            semantic_executor: None,
         }
     }
     RsFlowPlan {
         plan_id: "designedWishVerifyFlow".into(), plan_uri: String::new(), plan_sha256: String::new(),
         initial_stage_id: "wish".into(),
         stages: vec![
-            RsStageSpec { stage_id: "wish".into(), next_stage_ids: vec!["verify".into()], exit_checkpoint_ids: vec!["wishAccepted".into()], completes_flow: false },
-            RsStageSpec { stage_id: "verify".into(), next_stage_ids: vec![], exit_checkpoint_ids: vec!["outcomeAccepted".into()], completes_flow: true },
+            RsStageSpec { stage_id: "wish".into(), next_stage_ids: vec!["verify".into()], exit_checkpoint_ids: vec!["wishAccepted".into()], completes_flow: false, on_reject_stage_id: None },
+            RsStageSpec { stage_id: "verify".into(), next_stage_ids: vec![], exit_checkpoint_ids: vec!["outcomeAccepted".into()], completes_flow: true, on_reject_stage_id: None },
         ],
         checkpoints: vec![
             gate("wishAccepted", "wish", &[
@@ -31,6 +33,8 @@ pub fn wish_verify_flow_plan() -> RsFlowPlan {
                 "Diagrams carry the explanation where a diagram is clearer than prose, no statement goes beyond what the evidence supports, and nothing is added that the requester did not ask for.",
             ]),
         ],
+        actions: vec![],
+        prompts: vec![],
     }
 }
 
