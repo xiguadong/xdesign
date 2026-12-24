@@ -1328,9 +1328,10 @@ pub fn check(
     result_uri: Option<&str>,
     operation_id: &str,
     syntactic_only: bool,
+    config_path: Option<&str>,
     store: &RsStore,
 ) -> Result<(Value, i32), StageError> {
-    check_with_result(id, result_uri, None, operation_id, syntactic_only, store)
+    check_with_result(id, result_uri, None, operation_id, syntactic_only, config_path, store)
 }
 
 pub fn check_with_inline_result(
@@ -1346,6 +1347,7 @@ pub fn check_with_inline_result(
         Some((inline_result, inline_bytes)),
         operation_id,
         true,
+        None,
         store,
     )
 }
@@ -1356,6 +1358,7 @@ fn check_with_result(
     inline: Option<(StageResult, Vec<u8>)>,
     operation_id: &str,
     syntactic_only: bool,
+    config_path: Option<&str>,
     store: &RsStore,
 ) -> Result<(Value, i32), StageError> {
     if existing_outcome(store, operation_id)?.is_none() {
@@ -1409,6 +1412,7 @@ fn check_with_result(
             &result_bytes,
             operation_id,
             syntactic_only,
+            config_path,
         )
     })();
     outcome.map_err(|error| match error {
@@ -1427,6 +1431,7 @@ fn run_check(
     result_bytes: &[u8],
     operation_id: &str,
     syntactic_only: bool,
+    config_path: Option<&str>,
 ) -> Result<(Value, i32), StageError> {
     let integrity: Vec<_> = loaded
         .visits()
@@ -1564,7 +1569,20 @@ fn run_check(
                 supplied_cps.insert(entry.checkpoint_id.clone());
             }
         }
-        let exec_verdicts = super::actions::run_semantic_executors(&stored, &run, &supplied_cps)?;
+        let mut exec_verdicts = super::actions::run_semantic_executors(&stored, &run, &supplied_cps)?;
+        let mut handled_cps = supplied_cps.clone();
+        for cp_id in exec_verdicts.keys() {
+            handled_cps.insert(cp_id.clone());
+        }
+        let orca_verdicts = super::orca_review::run_configured_orca_reviews(
+            &stored,
+            &run,
+            &handled_cps,
+            config_path,
+        )?;
+        for (cp_id, verdicts) in orca_verdicts {
+            exec_verdicts.entry(cp_id).or_default().extend(verdicts);
+        }
         if !exec_verdicts.is_empty() {
             let mut merged = BTreeMap::new();
             if let Some(res) = result.as_ref() {
