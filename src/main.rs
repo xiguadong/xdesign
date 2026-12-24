@@ -379,7 +379,7 @@ fn main() {
     }
     if matches!(
         args.get(1).map(String::as_str),
-        Some("init" | "next" | "check" | "act" | "signoff" | "verify" | "inspect")
+        Some("init" | "next" | "check" | "act" | "review" | "signoff" | "verify" | "inspect")
     ) {
         match xdesign::auth::cli::has_remote_selector(&args[1..]) {
             Ok(Some((url, key))) => {

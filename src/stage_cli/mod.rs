@@ -1,5 +1,6 @@
 mod actions;
 pub mod locks;
+mod orca_review;
 mod persistent;
 mod store;
 mod verify;
@@ -74,10 +75,11 @@ impl std::fmt::Display for StageError {
 
 pub const HELP: &str =
     "Usage: xdesign pm version|feature|decision|explore|req-baseline|summary [OPTIONS]
-       xdesign init WISH_ID --flow dev-flow-v2|dev-flow [--wish FILE] [--checks FILE] [--store-root PATH]
+       xdesign init WISH_ID [--wish FILE] [--checks FILE] [--config FILE] [--store-root PATH]
        xdesign next WISH_ID [--store-root PATH]
        xdesign act WISH_ID ACTION_ID [--dry-run] [--operation-id ID] [--store-root PATH] [-- EXTRA_ARGS...]
-       xdesign check WISH_ID [--result FILE] [--syntactic-only] [--operation-id ID] [--store-root PATH]
+       xdesign review WISH_ID [--dry-run] [--config FILE] [--result FILE] [--operation-id ID] [--store-root PATH]
+       xdesign check WISH_ID [--result FILE] [--syntactic-only] [--config FILE] [--operation-id ID] [--store-root PATH]
        xdesign verify WISH_ID [--store-root PATH]
        xdesign signoff WISH_ID (--accept | --reject | --target-blocked) --rationale TEXT [--return-stage STAGE] [--checkpoint ID] [--identity HANDLE] [--operation-id ID] [--store-root PATH]
        xdesign inspect WISH_ID [--json | --backend legacy|store [--revision N]] [--store-root PATH]
@@ -87,7 +89,7 @@ pub const HELP: &str =
 
 Run from the project root.
 pm manages unified project management records (versions, features, decisions, explore graduations, and SysML requirement baselines) directly inside the immutable .xdesign store.
-init/next/act/check/verify/signoff drive the 6-stage single-iteration flow (dev-flow-v2) with 3-layer upstream freeze locks (R / L1 / L2).
+init/next/act/review/check/verify/signoff drive the 6-stage dev-flow with project-configured Orca heterogeneous review (xdesign.json) and 3-layer upstream freeze locks (R / L1 / L2).
 locks --json exports active upstream frozen artifacts for real-time PreToolUse document hooks.
 inspect --json exports a read-only run snapshot for external observer tools (:8767/trace/<wish_id>).";
 
@@ -730,6 +732,7 @@ fn check(
     result_uri: Option<&str>,
     operation_id: Option<&str>,
     syntactic_only: bool,
+    config_path: Option<&str>,
     handle: Option<&xdesign::storage::RsStore>,
 ) -> Result<(Value, i32), StageError> {
     if store::is_persistent(id, handle)? {
@@ -741,6 +744,7 @@ fn check(
             result_uri,
             &operation_id,
             syntactic_only,
+            config_path,
             handle.ok_or("missing persistent handle")?,
         )
     } else {
@@ -912,6 +916,7 @@ fn dispatch_guarded(
             let mut flow: Option<&str> = None;
             let mut wish: Option<&str> = None;
             let mut checks: Option<&str> = None;
+            let mut config_path: Option<&str> = None;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -927,16 +932,33 @@ fn dispatch_guarded(
                         checks = args.get(i + 1).map(String::as_str);
                         i += 2;
                     }
+                    "--config" => {
+                        config_path = args.get(i + 1).map(String::as_str);
+                        i += 2;
+                    }
                     _ => return Err(format!("invalid arguments\n{HELP}").into()),
                 }
             }
-            let flow = flow.ok_or_else(|| format!("invalid arguments\n{HELP}"))?;
+            let loaded_cfg = orca_review::load_project_config(config_path)?;
+            let checks_owned = checks
+                .map(str::to_owned)
+                .or_else(|| loaded_cfg.as_ref().and_then(|(_, c)| c.checks_file.clone()));
+            let flow_owned = match flow {
+                Some(f) => f.to_owned(),
+                None => match loaded_cfg
+                    .as_ref()
+                    .and_then(|(_, c)| c.default_flow.as_deref())
+                {
+                    None | Some("dev-flow") | Some("dev-flow-v2") => "dev-flow-v2".to_owned(),
+                    Some(other) => other.to_owned(),
+                },
+            };
             Ok((
                 init(
                     id,
-                    flow,
+                    &flow_owned,
                     wish,
-                    checks,
+                    checks_owned.as_deref(),
                     handle.ok_or("missing persistent handle")?,
                 )?,
                 0,
@@ -963,6 +985,7 @@ fn dispatch_guarded(
         "check" => {
             let mut result_uri: Option<&str> = None;
             let mut operation_id: Option<&str> = None;
+            let mut config_path: Option<&str> = None;
             let mut syntactic_only = false;
             let mut i = 2;
             while i < args.len() {
@@ -983,6 +1006,14 @@ fn dispatch_guarded(
                         );
                         i += 2;
                     }
+                    "--config" => {
+                        config_path = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --config")?,
+                        );
+                        i += 2;
+                    }
                     "--syntactic-only" => {
                         syntactic_only = true;
                         i += 1;
@@ -990,7 +1021,54 @@ fn dispatch_guarded(
                     _ => return Err(format!("invalid arguments\n{HELP}").into()),
                 }
             }
-            check(id, result_uri, operation_id, syntactic_only, handle)
+            check(id, result_uri, operation_id, syntactic_only, config_path, handle)
+        }
+        "review" => {
+            let mut dry_run = false;
+            let mut config_path: Option<&str> = None;
+            let mut result_uri: Option<&str> = None;
+            let mut operation_id: Option<&str> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--config" => {
+                        config_path = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --config")?,
+                        );
+                        i += 2;
+                    }
+                    "--result" => {
+                        result_uri = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --result")?,
+                        );
+                        i += 2;
+                    }
+                    "--operation-id" => {
+                        operation_id = Some(
+                            args.get(i + 1)
+                                .map(String::as_str)
+                                .ok_or("missing value for --operation-id")?,
+                        );
+                        i += 2;
+                    }
+                    _ => return Err(format!("invalid arguments\n{HELP}").into()),
+                }
+            }
+            if dry_run {
+                let (stored, run, _) = observe(id, handle)?;
+                let plan = orca_review::dry_run_plan(&stored, &run, config_path)?;
+                Ok((plan, 0))
+            } else {
+                check(id, result_uri, operation_id, false, config_path, handle)
+            }
         }
         "act" => {
             let action_id = args
